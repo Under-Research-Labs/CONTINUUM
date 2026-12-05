@@ -9,6 +9,13 @@ All notable changes to this project are documented here. The format follows
 Test counts: ~5100 collected on a minimal env.
 
 ### Added
+- **Versioned recovery-correctness scorecard envelope (#293).**
+  The fault-injection and horizon emitters now stamp `schema_version: 1` on the shared
+  report envelope (additive, documented in both emitter docstrings). `benchmarks/README.md`
+  gains the grader contract: scenario format, scorecard metric formulas, driver protocol,
+  out-of-band verification rule, and submission steps. The top-level README gains a
+  "Benchmark your framework" section pointing at it. Tests pin the versioned envelope
+  in both suites and that the two emitters agree on the version.
 - **Coverage for the lease coordinator's naive timestamps, URL resolution, and
   SQLite close (#2137).**
   `tests/test_lease.py` pins `_to_epoch`'s naive-datetime-as-UTC fallback (so naive
