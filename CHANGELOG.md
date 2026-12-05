@@ -9,6 +9,20 @@ All notable changes to this project are documented here. The format follows
 Test counts: ~5100 collected on a minimal env.
 
 ### Added
+- **An evidence export manifest, so a truncated stream is detectable (#2083).**
+  `verify_export` proves that the primitives it is handed are internally
+  consistent, but a stream with its tail dropped keeps contiguous sequences and
+  valid `prev_hash` links, so a receiver reading only the primitives could not
+  tell a short stream from a complete one. `export_manifest` now publishes the
+  stream's `run_id`, `count` and `head_hash`; `export_bundle` ships that
+  manifest alongside the primitives in one JSON document; and `verify_bundle`
+  refuses a stream whose length or head disagrees with its manifest. The
+  manifest is authoritative only when a receiver holds it apart from the
+  primitives it checks, which is the same limit the unkeyed chain already has.
+  `tests/test_interchange_evidence.py` pins the gap `verify_export` alone
+  leaves, then pins that a dropped tail, a rewritten readable field, a missing
+  manifest and a disagreeing count are all refused. No existing behaviour
+  changed: `export_evidence` and `verify_export` are untouched.
 - **Coverage for the lease coordinator's naive timestamps, URL resolution, and
   SQLite close (#2137).**
   `tests/test_lease.py` pins `_to_epoch`'s naive-datetime-as-UTC fallback (so naive
@@ -432,6 +446,18 @@ Test counts: ~5100 collected on a minimal env.
   are configured.
 ### Fixed
 
+- **Merge validation refusals, dashboard empty sections, and the DOT export are
+  now covered (#2190, #2192, #2194).**
+  `tests/test_merge_gate_source_494.py` drives `approve_merge`'s refusals (a
+  blank reason, a self-merge, and target and source anchors that are negative
+  or past the run head) and pins that an explicit `source_anchor_sequence` is
+  recorded verbatim on `RUN_MERGED`. `tests/test_observability.py` covers the
+  negative-duration guard on `record_time`, `Metrics.reset`, and the dashboard's
+  empty-statuses and uncertain-side-effects sections.
+  `tests/test_provenance_graph.py` covers `to_dot` (header, per-origin fill
+  colours, edges, quote escaping), a diamond dependency visited once, a
+  `caused_by` that names no node, and the deduplication in `downstream_of`.
+  Tests only, no runtime change.
 - **The StateExtractor seam can carry the trust watermark its base folded
   with (#2039).** `#1933` seeded the watermark for the two shipped resume
   paths, but the exported extraction seam laundered the same way with no way
