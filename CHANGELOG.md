@@ -9,6 +9,14 @@ All notable changes to this project are documented here. The format follows
 Test counts: ~5100 collected on a minimal env.
 
 ### Added
+- **Published token/storage cost table for the four durability strategies (#297).**
+  `benchmarks/run.py` now aggregates `run_four_strategies_benchmark` results (checkpoint
+  bytes written, bytes read at resume, revalidation calls, resume and replay token
+  estimates, duplicate side effects) into a markdown table that the nightly publish
+  regenerates inside the bench block of `references/bench.md` and the README.
+  `references/bench.md` gains the methodology, a committed total=100 snapshot, and a
+  crossover analysis measured at totals 50, 100, and 200. Tests pin the aggregation
+  and the cost relationships between strategies on identical scenarios.
 - **Coverage for the lease coordinator's naive timestamps, URL resolution, and
   SQLite close (#2137).**
   `tests/test_lease.py` pins `_to_epoch`'s naive-datetime-as-UTC fallback (so naive
