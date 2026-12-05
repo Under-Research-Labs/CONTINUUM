@@ -115,3 +115,26 @@ def test_main_dry_run_writes_drafts_and_creates_nothing(tmp_path: Path) -> None:
     text = out.read_text(encoding="utf-8")
     assert "[good first issue] tests: cover" in text
     assert "hacktoberfest-accepted" in text
+
+
+def test_candidates_skip_postgres_paths(tmp_path: Path) -> None:
+    _write_source(tmp_path)
+    coverage = _coverage([2, 3, 4, 5, 6, 11, 12, 13])
+    coverage["files"]["src/storage/postgres.py"] = coverage["files"].pop("src/demo.py")
+    # src/demo.py no longer in coverage; the postgres entry resolves its
+    # missing lines against a nonexistent file, and exclusion wins first.
+    assert gen.candidates_from_coverage(coverage, tmp_path) == []
+
+
+def test_is_duplicate_matches_module_stem_title() -> None:
+    candidate = {
+        "path": "src/continuum/recovery/engine.py",
+        "module": "engine",
+        "function": "RecoveryEngine.assess",
+        "short_name": "assess",
+        "missing_lines": [1, 2, 3],
+        "missing_count": 3,
+        "percent": 50.0,
+    }
+    title = "tests: cover RecoveryEngine.assess confirmation skip and scope defaults"
+    assert gen.is_duplicate(candidate, [title]) is True

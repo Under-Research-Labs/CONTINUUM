@@ -55,12 +55,24 @@ def _enclosing_functions(path: Path) -> list[tuple[int, int, str]]:
 
 
 def candidates_from_coverage(
-    coverage: dict, src_root: Path, *, min_missing: int = 5, per_file: int = 3
+    coverage: dict,
+    src_root: Path,
+    *,
+    min_missing: int = 5,
+    per_file: int = 3,
+    exclude: tuple[str, ...] = ("postgres",),
 ) -> list[dict]:
-    """Group missing lines by function; return ranked issue candidates."""
+    """Group missing lines by function; return ranked issue candidates.
+
+    Paths containing any ``exclude`` substring are skipped: the Postgres
+    backend reads near-uncovered locally because its tests need a live
+    service (CI runs them), so its local gaps are not beginner tasks.
+    """
     files = coverage.get("files", {})
     ranked: list[dict] = []
     for rel_path, data in files.items():
+        if any(part in rel_path for part in exclude):
+            continue
         missing = sorted(set(data.get("missing_lines") or []))
         if len(missing) < min_missing:
             continue
@@ -182,12 +194,17 @@ def is_duplicate(candidate: dict, titles: list[str]) -> bool:
     """Skip candidates already tracked by an open issue title."""
     title = draft_title(candidate).lower()
     needles = (title, candidate["function"].lower(), Path(candidate["path"]).name.lower())
+    short_name = needles[1].split(".")[-1]
+    module_stem = Path(candidate["path"]).stem.lower()
     for existing in titles:
         lowered = existing.lower()
         if lowered == title:
             return True
-        # An existing issue naming the same file and function wins.
-        if needles[1].split(".")[-1] in lowered and needles[2] in lowered:
+        # An existing issue naming the same function and module wins,
+        # whether it spells the file (engine.py) or the qualified owner
+        # (RecoveryEngine.assess). Matches are reviewed by a maintainer
+        # before filing, so a rare false skip costs nothing.
+        if short_name in lowered and (needles[2] in lowered or module_stem in lowered):
             return True
     return False
 
@@ -199,13 +216,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", default="", help="owner/repo for dedupe titles and --create")
     parser.add_argument("--limit", type=int, default=5, help="max drafts to emit")
     parser.add_argument("--min-missing", type=int, default=5, help="min missing lines per file")
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        help="extra path substrings to skip (repeatable); postgres is always skipped",
+    )
     parser.add_argument("--out", default="good_first_issue_drafts.md", help="draft output path")
     parser.add_argument("--create", action="store_true", help="file the drafts as GitHub issues")
     args = parser.parse_args(argv)
 
     repo_root = Path(args.src_root).resolve()
     coverage = json.loads(Path(args.coverage).read_text(encoding="utf-8"))
-    candidates = candidates_from_coverage(coverage, repo_root, min_missing=args.min_missing)
+    candidates = candidates_from_coverage(
+        coverage,
+        repo_root,
+        min_missing=args.min_missing,
+        exclude=("postgres", *args.exclude),
+    )
     titles = open_issue_titles(args.repo) if args.repo else []
     fresh = [c for c in candidates if not is_duplicate(c, titles)][: args.limit]
 
