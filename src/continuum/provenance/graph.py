@@ -1,7 +1,8 @@
 """Provenance DAG projector for claim-level causal graph (issue #552).
 
-Builds a read-only DAG from events where DECISION_CREATED and ACTION_RECORDED
-carry ``caused_by: list[event_id]`` edges. Nodes are hash-chained events of
+Builds a read-only DAG from events where EVIDENCE_ADDED, FINDING_ADDED,
+DECISION_CREATED and ACTION_RECORDED carry ``caused_by: list[event_id]``
+edges. Nodes are hash-chained events of
 types EVIDENCE_ADDED, FINDING_ADDED, DECISION_CREATED, ACTION_RECORDED.
 Edges are caller-declared, never inferred. The graph is a pure fold over
 events, so it survives compaction when the caller supplies archived rows.
