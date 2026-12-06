@@ -270,6 +270,22 @@ Side effects performed: 630  Duplicate re-attempts refused by the ledger: 79
 Fault-injection: 7 scenarios, detection 1.0, unsafe 0.0
 <!-- BENCH:END -->
 
+### Benchmark your framework
+
+The suites above form a recovery-correctness grader (issue #293) that
+scores any framework on the same fault schedules: duplicate side effects
+after a hard kill, stale-state actions after resume, correct recovery
+verdicts, and the token/storage cost of resuming. Implement the driver
+protocol (`Baseline` in `continuum.benchmark.baselines`: a `name` plus
+`run(storage, run_id)`), run it through `benchmarks/fault_injection/` or
+`benchmarks/horizon/`, and submit the emitted JSON and Markdown scorecard
+(`schema_version` 1 envelope) with your driver. Scoring is out of band:
+the grader reads side effects from the effects log and ledger, never from
+agent self-report. The scenario format, metric formulas, and submission
+steps are documented in [benchmarks/README.md](benchmarks/README.md#recovery-correctness-grader-scenario-format-and-scorecard-issue-293);
+durable token/storage cost comparisons live in
+[references/bench.md](references/bench.md#token-and-storage-cost-of-durability-issue-297).
+
 ## MCP Integration
 
 CONTINUUM ships an MCP server so an agent can record progress, checkpoint, and route external side effects through the ledger without embedding the library:
@@ -616,6 +632,8 @@ CONTINUUM was created by **Anandhu P Shaji** ([@Cyrax321](https://github.com/Cyr
 This project is open source under Apache 2.0 and deliberately built to be extended: by researchers validating the recovery semantics, by engineers porting the ledger or MCP server to other frameworks or languages, and by anyone turning the planned roadmap into reality. A good place to start is the `good first issue` label on the [issue tracker](https://github.com/Cyrax321/CONTINUUM/issues), or the open correctness bugs listed in STATUS.md.
 
 Open an issue before submitting large PRs. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full contribution guide, including the [Code of Conduct](CODE_OF_CONDUCT.md) and the [Security policy](SECURITY.md).
+
+Questions, ideas, and show-and-tell live in [GitHub Discussions](https://github.com/Under-Research-Labs/CONTINUUM/discussions). Maintainers grow the contributor pipeline weekly (fresh scoped issues generated from coverage gaps): see the [contributor outreach playbook](docs/contributor-outreach.md).
 
 ### Contributors
 
