@@ -330,6 +330,32 @@ def test_render_dashboard_marks_partial_as_degraded_not_unknown() -> None:
     assert f"  {unknown_symbol} goal: partial" not in out
 
 
+def test_record_time_rejects_a_negative_duration() -> None:
+    """A negative elapsed time is a measurement bug, not a value to store (#2192).
+
+    ``record_time`` guards the sign so a caller that subtracts its timestamps
+    backwards fails loudly instead of silently shrinking a timer.
+    """
+    import pytest
+
+    metrics = Metrics()
+    with pytest.raises(ValueError, match="elapsed time may not be negative"):
+        metrics.record_time("validate", -0.5)
+    assert "validate" not in metrics.timers
+
+
+def test_reset_clears_all_three_metric_maps() -> None:
+    """``reset`` empties counters, timers and gauges in place (#2192)."""
+    metrics = Metrics()
+    metrics.increment(CHECKPOINTS_CREATED, 2)
+    metrics.record_time("validate", 1.25)
+    metrics.set_gauge("validation.invalid", 3)
+
+    metrics.reset()
+
+    assert metrics.snapshot() == {"counters": {}, "timers": {}, "gauges": {}}
+
+
 def test_render_dashboard_shows_no_components_validated_when_statuses_empty() -> None:
     """An empty validation report renders the fallback line, not a blank section."""
     state = SemanticState(run_id="run_empty", goal=Goal(description="nothing validated"))

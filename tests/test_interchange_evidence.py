@@ -13,11 +13,15 @@ from continuum.cli import ExitCode, main
 from continuum.events import EventType
 from continuum.interchange.evidence import (
     Checkpoint,
+    EvidenceManifest,
     EvidencePrimitive,
     Observation,
     Relation,
     Transition,
+    export_bundle,
     export_evidence,
+    export_manifest,
+    verify_bundle,
     verify_export,
 )
 from continuum.models import ConstraintPinned, Origin, Run
@@ -706,3 +710,203 @@ def test_verify_export_treats_unhashable_signature_inputs_as_broken() -> None:
     with pytest.raises(TypeError):
         stable_hash(tampered[2]["signature_inputs"])
     assert verify_export(tampered) is False
+
+
+# ---------------------------------------------------------------------------
+# Truncation detection (issue #2083)
+#
+# ``verify_export`` walks the primitives it is given, so it proves that what it
+# holds is internally consistent but not that it holds everything. Dropping the
+# tail leaves contiguous sequences and valid ``prev_hash`` links, and the
+# receiver had no published total to compare against. The manifest gives it one.
+# ---------------------------------------------------------------------------
+
+
+def _truncation_store() -> SQLiteStorage:
+    """A store with three readable primitives on one run."""
+    store = SQLiteStorage(":memory:")
+    store.create_run(Run(run_id="r1", goal="demo"))
+    store.append_event("r1", EventType.RUN_STARTED, {"goal": "demo", "total": 1})
+    store.append_event(
+        "r1",
+        EventType.FINDING_ADDED,
+        {"finding_id": "f1", "claim": "the dataset is clean", "evidence": ["ev1"]},
+    )
+    store.append_event(
+        "r1",
+        EventType.TOOL_COMPLETED,
+        {"tool": "write_file", "path": "/safe/out.txt", "external_id": "span1"},
+    )
+    return store
+
+
+def test_verify_export_alone_cannot_see_a_dropped_tail() -> None:
+    """Pin the gap the manifest exists to close, so a regression is visible.
+
+    A truncated stream is internally consistent: this is not a bug in
+    ``verify_export``, it is why completeness needs a published total.
+    """
+    store = _truncation_store()
+    try:
+        primitives = [
+            json.loads(json.dumps(p.model_dump(mode="json"))) for p in export_evidence(store, "r1")
+        ]
+    finally:
+        store.close()
+
+    assert verify_export(primitives) is True
+    assert verify_export(primitives[:-1]) is True
+
+
+def test_bundle_publishes_the_stream_extent() -> None:
+    """The manifest names the run, the primitive count and the head hash."""
+    store = _truncation_store()
+    try:
+        bundle = export_bundle(store, "r1")
+        manifest = export_manifest(store, "r1")
+    finally:
+        store.close()
+
+    assert bundle["manifest"]["run_id"] == "r1"
+    assert bundle["manifest"]["count"] == len(bundle["primitives"]) == 3
+    assert bundle["manifest"]["head_hash"] == bundle["primitives"][-1]["content_hash"]
+    assert isinstance(manifest, EvidenceManifest)
+    assert manifest.count == 3
+    assert manifest.head_hash == bundle["manifest"]["head_hash"]
+
+
+def test_verify_bundle_accepts_a_complete_stream() -> None:
+    """A round-tripped bundle verifies."""
+    store = _truncation_store()
+    try:
+        bundle = json.loads(json.dumps(export_bundle(store, "r1")))
+    finally:
+        store.close()
+
+    assert verify_bundle(bundle) is True
+
+
+def test_verify_bundle_rejects_a_dropped_tail() -> None:
+    """The truncated-tail case the issue reports now fails (#2083)."""
+    store = _truncation_store()
+    try:
+        bundle = json.loads(json.dumps(export_bundle(store, "r1")))
+    finally:
+        store.close()
+
+    bundle["primitives"] = bundle["primitives"][:-1]
+
+    assert verify_bundle(bundle) is False
+
+
+def test_verify_bundle_rejects_a_rewritten_readable_field() -> None:
+    """Field tampering is still refused through the bundle path."""
+    store = _truncation_store()
+    try:
+        bundle = json.loads(json.dumps(export_bundle(store, "r1")))
+    finally:
+        store.close()
+
+    bundle["primitives"][1]["payload"]["claim"] = "the dataset is POISONED"
+
+    assert verify_bundle(bundle) is False
+
+
+def test_verify_bundle_rejects_a_missing_or_renamed_manifest() -> None:
+    """A document with no manifest cannot establish completeness."""
+    store = _truncation_store()
+    try:
+        bundle = json.loads(json.dumps(export_bundle(store, "r1")))
+    finally:
+        store.close()
+
+    assert verify_bundle({"primitives": bundle["primitives"]}) is False
+    assert verify_bundle({"manifest": bundle["manifest"]}) is False
+
+
+def test_verify_bundle_rejects_a_manifest_that_disagrees_with_its_count() -> None:
+    """A count the primitives do not meet is refused."""
+    store = _truncation_store()
+    try:
+        bundle = json.loads(json.dumps(export_bundle(store, "r1")))
+    finally:
+        store.close()
+
+    bundle["manifest"]["count"] = 5
+
+    assert verify_bundle(bundle) is False
+
+
+def test_verify_bundle_rejects_a_rewritten_manifest_run_id() -> None:
+    """A manifest whose run_id is rewritten to another run must not verify."""
+    store = _truncation_store()
+    try:
+        bundle = json.loads(json.dumps(export_bundle(store, "r1")))
+    finally:
+        store.close()
+
+    bundle["manifest"]["run_id"] = "different-run"
+
+    assert verify_bundle(bundle) is False
+
+
+def test_verify_bundle_rejects_a_head_only_mismatch() -> None:
+    """A count that matches but a head that does not is refused."""
+    store = _truncation_store()
+    try:
+        bundle = json.loads(json.dumps(export_bundle(store, "r1")))
+    finally:
+        store.close()
+
+    bundle["manifest"]["head_hash"] = "0" * 64
+
+    assert verify_bundle(bundle) is False
+
+
+def test_verify_bundle_rejects_a_nonempty_bundle_with_null_head() -> None:
+    """A manifest claiming no head while primitives are present is refused.
+
+    An empty run legitimately has count 0 and head_hash None, but a
+    nonempty stream with a null head has been rewritten or malformed.
+    """
+    store = _truncation_store()
+    try:
+        bundle = json.loads(json.dumps(export_bundle(store, "r1")))
+    finally:
+        store.close()
+
+    bundle["manifest"]["head_hash"] = None
+
+    assert verify_bundle(bundle) is False
+
+
+def test_verify_bundle_accepts_an_evidence_manifest_instance() -> None:
+    """A model instance manifest is accepted, symmetric with verify_export."""
+    store = _truncation_store()
+    try:
+        bundle = export_bundle(store, "r1")
+    finally:
+        store.close()
+
+    # Rebuild with the manifest as a model instance rather than a mapping.
+    bundle["manifest"] = EvidenceManifest.model_validate(bundle["manifest"])
+    assert verify_bundle(bundle) is True
+
+
+def test_an_empty_run_exports_an_empty_manifest() -> None:
+    """A run with no events has count 0 and no head, and still verifies."""
+    store = SQLiteStorage(":memory:")
+    try:
+        store.create_run(Run(run_id="empty", goal="nothing yet"))
+        bundle = json.loads(json.dumps(export_bundle(store, "empty")))
+    finally:
+        store.close()
+
+    assert bundle["manifest"] == {"run_id": "empty", "count": 0, "head_hash": None}
+    assert verify_bundle(bundle) is True
+
+
+@pytest.mark.parametrize("bad", [None, [], "not-a-bundle", 7, {"manifest": 1, "primitives": []}])
+def test_verify_bundle_rejects_input_that_is_not_a_bundle(bad: object) -> None:
+    """Malformed documents are refused rather than raising."""
+    assert verify_bundle(bad) is False  # type: ignore[arg-type]
