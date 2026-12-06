@@ -60,10 +60,16 @@ def _state(pinned_at: datetime) -> SemanticState:
 
 
 def test_unbounded_context_with_pins_reports_no_flags_when_markers_present() -> None:
-    """Success path: pins present in the render means no advisory flags."""
+    """Success path: pins present in the render means no advisory flags.
+
+    The assertion checks the complete hash-tagged marker, not just the ID
+    prefix: a render emitting the right ID with a wrong hash must fail here.
+    A fresh pin within grace raises no accounting flag, so ``notes == ()``
+    alone would not catch it.
+    """
     context = build_recovery_context(_state(utcnow()), pin_grace_seconds=3600)
 
-    assert "[pin:confirm-before-send:" in context.render()
+    assert "[pin:confirm-before-send:4cc0cefe]" in context.render()
     assert context.notes == ()
 
 
@@ -104,6 +110,10 @@ def test_budgeted_context_with_pins_kept_reports_no_flags() -> None:
 
     assert not context.truncated
     assert "ACTIVE CONSTRAINTS" in context.render()
+    # Same full-marker check as the unbounded success path: the ID prefix
+    # alone would pass with a wrong hash, and a fresh pin within grace
+    # raises no accounting flag to catch it.
+    assert "[pin:confirm-before-send:4cc0cefe]" in context.render()
     assert context.notes == ()
 
 
