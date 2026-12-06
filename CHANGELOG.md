@@ -18,6 +18,16 @@ Test counts: ~5100 collected on a minimal env.
   in `docs/diagrams/architecture.md`, `docs/architecture.html`, and
   `docs/index.html`. Two Python 3.14 expectation updates: `Optional[str]`
   rendering and the TypeError wording.
+- **Coverage for PLAN_UPSERT refusals, trajectory-report dedupe, and pin guards
+  (#2120).**
+  `tests/test_projection.py` asserts each of `plan_upsert`'s seven malformed-unit
+  `ProjectionError` messages exactly, the status mapping and `depends_on`
+  pass-through for a well-formed upsert, both `trajectory_report` dedupe arms
+  plus window-end sorting, `project_incremental`'s unknown-mode `ValueError`,
+  and `_condense`'s empty-reason fallback. `tests/test_projection_pins.py`
+  covers `_pin_marker_for_id`, the exact `grace_deadline` computation and its
+  overflow fallback to `None`, and pins the current naive-`pinned_at` raise.
+  Tests only, no runtime change.
 - **Provenance DOT paging and caused_by on evidence and finding payloads (#597).**
   `continuum provenance --dot --limit N --offset M` now pages DOT output the same
   display-only way as the text listing (edges appear only when both endpoints are
