@@ -182,3 +182,28 @@ def test_snapshot_success_still_records_file_facts(tmp_path: Path) -> None:
     )
     assert payload["bytes"] == len(b"build output")
     assert payload["sha256"] == hashlib.sha256(b"build output").hexdigest()
+
+
+def test_is_legacy_precompact_hook_recognises_the_hand_written_recipe() -> None:
+    """The pre-#449 hand-written recipe is recognised, in both spellings (#2371)."""
+    from continuum.clienthooks import _is_legacy_precompact_hook
+
+    assert (
+        _is_legacy_precompact_hook({"command": "continuum observe > precompact-resume.json"})
+        is True
+    )
+    assert (
+        _is_legacy_precompact_hook({"command": "python -m continuum.cli precompact-verify.json"})
+        is True
+    )
+
+
+def test_is_legacy_precompact_hook_rejects_non_string_and_unparsable_commands() -> None:
+    """No marker, no continuum call, or an unparsable command is not legacy (#2371)."""
+    from continuum.clienthooks import _is_legacy_precompact_hook
+
+    assert _is_legacy_precompact_hook({}) is False
+    assert _is_legacy_precompact_hook({"command": 123}) is False
+    assert _is_legacy_precompact_hook({"command": 'continuum "precompact-resume.json'}) is False
+    assert _is_legacy_precompact_hook({"command": "cat precompact-resume.json"}) is False
+    assert _is_legacy_precompact_hook({"command": "continuum observe"}) is False
