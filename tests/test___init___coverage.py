@@ -79,7 +79,7 @@ def test_to_json_escapes_non_ascii_by_default() -> None:
 
     raw = _to_json([result])
 
-    assert "caf\u00e9" in raw
+    assert r"caf\u00e9" in raw
     assert json.loads(raw)[0]["method"] == "café"
 
 
