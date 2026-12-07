@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import io
+import json
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
-
+from continuum.mcp.authz import CONFIRM_ENV_VAR, AuthorizationPolicy
+from continuum.mcp.server import build_server
 from continuum.serve.server import MAX_SIDECAR_BODY_BYTES, SidecarHTTP, SidecarServer
+from tests.mcp_helpers import fake_context as _ctx
+
+TEST_CLIENT = "pytest-client"
 
 
 class _FakeHeaders:
@@ -107,3 +113,121 @@ def test_read_body_bounded_refuses_chunked_encoding(handler_class: Any) -> None:
     result, captured = _read_bounded(handler_class, {"Transfer-Encoding": "chunked"}, b"0\r\n\r\n")
     assert result is None
     assert captured == [(400, {"error": "chunked Transfer-Encoding is not supported"})]
+
+
+# --- continuum_recovery_advisory failure arms (#2230) ----------------------- #
+
+
+@pytest.fixture(autouse=True)
+def _no_confirm_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the confirmation gate deterministic (issue #201)."""
+    monkeypatch.delenv(CONFIRM_ENV_VAR, raising=False)
+
+
+@pytest.fixture
+def server_ctx() -> Iterator[tuple[Any, Any]]:
+    """A server whose caller is authorized to mutate."""
+    from continuum.storage import SQLiteStorage
+
+    storage = SQLiteStorage(":memory:")
+    server, ctx = build_server(
+        storage=storage, policy=AuthorizationPolicy([TEST_CLIENT])
+    )
+    yield server, ctx
+    ctx.close()
+
+
+async def _call(server: Any, name: str, **arguments: Any) -> dict[str, Any]:
+    """Invoke a tool the way a client would and parse its JSON result."""
+    result = await server.call_tool(name, arguments, context=_ctx(TEST_CLIENT))
+    assert result.content, f"{name} returned no content"
+    return json.loads(result.content[0].text)
+
+
+async def _seed_run(server: Any, run_id: str = "run_1") -> None:
+    await _call(
+        server,
+        "continuum_record_progress",
+        run_id=run_id,
+        completed=20,
+        total=100,
+        goal="Analyze 100 documents",
+    )
+
+
+@pytest.mark.asyncio
+async def test_advisory_reports_no_liveness_when_its_probe_fails(
+    server_ctx: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failing liveness probe degrades to an empty verdict, never an error."""
+
+    def _boom(storage: Any, run_id: str) -> dict[str, Any]:
+        raise RuntimeError("health store down")
+
+    monkeypatch.setattr("continuum.recovery.health.advisory_for_storage", _boom)
+    server, _ = server_ctx
+    await _seed_run(server)
+    payload = await _call(server, "continuum_recovery_advisory", run_id="run_1")
+
+    assert payload["liveness"] == {"breached": False, "silence_seconds": None}
+
+
+@pytest.mark.asyncio
+async def test_advisory_carries_a_generated_trajectory_report(
+    server_ctx: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A trajectory report that exists is carried through as JSON."""
+
+    class _StubReport:
+        def model_dump(self, *, mode: str = "json") -> dict[str, Any]:
+            return {"x": 1}
+
+    monkeypatch.setattr(
+        "continuum.analysis.trajectory_report.health_maybe_generate_trajectory_report",
+        lambda storage, run_id: _StubReport(),
+    )
+    server, _ = server_ctx
+    await _seed_run(server)
+    payload = await _call(server, "continuum_recovery_advisory", run_id="run_1")
+
+    assert payload["trajectory_report"] == {"x": 1}
+
+
+@pytest.mark.asyncio
+async def test_advisory_omits_the_trajectory_report_when_generation_fails(
+    server_ctx: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failing trajectory generator is swallowed; the advisory still answers."""
+
+    def _boom(storage: Any, run_id: str) -> None:
+        raise RuntimeError("trajectory store down")
+
+    monkeypatch.setattr(
+        "continuum.analysis.trajectory_report.health_maybe_generate_trajectory_report",
+        _boom,
+    )
+    server, _ = server_ctx
+    await _seed_run(server)
+    payload = await _call(server, "continuum_recovery_advisory", run_id="run_1")
+
+    assert payload["trajectory_report"] is None
+
+
+@pytest.mark.asyncio
+async def test_advisory_marks_fatigue_unavailable_when_its_probe_fails(
+    server_ctx: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failing fatigue probe degrades to an unavailable status, never an error."""
+
+    def _boom(storage: Any, run_id: str) -> dict[str, Any]:
+        raise RuntimeError("fatigue store down")
+
+    monkeypatch.setattr("continuum.recovery.fatigue.fatigue_advisory", _boom)
+    server, _ = server_ctx
+    await _seed_run(server)
+    payload = await _call(server, "continuum_recovery_advisory", run_id="run_1")
+
+    assert payload["reviewer_fatigue"] == {
+        "status": "unavailable",
+        "error": "fatigue store down",
+    }
