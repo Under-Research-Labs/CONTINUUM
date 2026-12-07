@@ -71,17 +71,37 @@ def test_self_report_guidance_empty_when_uncertain_actions() -> None:
     assert self_report_guidance(decision) == {}
 
 
-def test_self_report_guidance_empty_when_other_blocking() -> None:
+@pytest.mark.parametrize(
+    ("component", "status"),
+    [
+        (Component.GOAL, StateStatus.STALE),
+        (Component.EXTERNAL_DEPENDENCY, StateStatus.REQUIRES_REVIEW),
+    ],
+    ids=["self-report-component-with-stale-status", "other-component-with-review-status"],
+)
+def test_self_report_guidance_empty_when_other_blocking(
+    component: Component, status: StateStatus
+) -> None:
     decision = _make_decision(external_report=True)
     statuses = [
         *decision.validation.report.statuses,
         ComponentValidationEntry(
-            component=Component.EXTERNAL_DEPENDENCY,
-            status=StateStatus.STALE,
+            component=component,
+            status=status,
             detail="the pinned version changed",
         ),
     ]
     report = decision.validation.report.model_copy(update={"statuses": statuses})
+    decision = replace(decision, validation=replace(decision.validation, report=report))
+
+    assert self_report_guidance(decision) == {}
+
+
+def test_self_report_guidance_empty_without_blocking_statuses() -> None:
+    decision = _make_decision(external_report=True)
+    assert decision.mode is RecoveryMode.REQUEST_HUMAN
+
+    report = decision.validation.report.model_copy(update={"statuses": []})
     decision = replace(decision, validation=replace(decision.validation, report=report))
 
     assert self_report_guidance(decision) == {}
@@ -136,7 +156,7 @@ def test_human_steps_for_reconcile_action_without_probe() -> None:
     assert len(steps) == 1
     assert "send_invoice" in steps[0]
     assert "invoice-123" in steps[0]
-    assert "continuum_reconcile_action(run_id=run_1, action_key=" in steps[0]
+    assert f"continuum_reconcile_action(run_id=run_1, action_key={action.action_id}" in steps[0]
     assert "no probe registered in config/reconcilers.json" in steps[0]
 
 
