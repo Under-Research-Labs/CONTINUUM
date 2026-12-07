@@ -104,6 +104,4 @@ def test_sibling_entries_are_left_alone() -> None:
     entry = ensure_authorization_entry(raw, "send_invoice", "auth-2")
     assert entry == {"counter": 0, "max_attempts": 5}
     assert raw[AUTHORIZATION_BOUND_KEY]["send_invoice"]["auth-1"] is other
-    assert raw[AUTHORIZATION_BOUND_KEY]["deploy"] == {
-        "auth-9": {"counter": 0, "max_attempts": 2}
-    }
+    assert raw[AUTHORIZATION_BOUND_KEY]["deploy"] == {"auth-9": {"counter": 0, "max_attempts": 2}}
