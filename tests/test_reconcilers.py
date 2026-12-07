@@ -896,3 +896,41 @@ def test_load_reconcilers_rejects_non_dict_probes_and_non_string_command(tmp_pat
     p.write_text('{"probes": {"send_invoice": {"command": 123}}}', encoding="utf-8")
     with pytest.raises(ReconcilerConfigError, match="needs a string 'command'"):
         load_reconcilers(p)
+
+
+# --- probe_verdict launch failures (issue #2384) ---------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("error", "shown"),
+    [
+        (OSError("no shell"), "no shell"),
+        (
+            FileNotFoundError(2, "No such file or directory", "/bin/sh"),
+            "[Errno 2] No such file or directory: '/bin/sh'",
+        ),
+    ],
+)
+def test_probe_verdict_that_cannot_start_is_an_error(
+    monkeypatch: pytest.MonkeyPatch, error: OSError, shown: str
+) -> None:
+    """Patched because a shell launch only raises OSError when the shell itself is gone.
+
+    The missing-shell case is the realistic one: ``FileNotFoundError`` is an
+    ``OSError`` subclass, so both spellings land on the same arm and the action
+    stays unsettled instead of looking like a verdict.
+    """
+
+    def cannot_start(*args: object, **kwargs: object) -> None:
+        raise error
+
+    monkeypatch.setattr(reconcilers.subprocess, "run", cannot_start)
+    action = Action(
+        run_id="run_1",
+        action_type="send_invoice",
+        arguments={},
+        status=ActionStatus.STARTED,
+    )
+    verdict, detail = probe_verdict({"command": "anything", "timeout": 5}, action)
+    assert verdict == "error"
+    assert detail == f"probe for 'send_invoice' failed to run: {shown}"
