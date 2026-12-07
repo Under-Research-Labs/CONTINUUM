@@ -16,7 +16,11 @@ from __future__ import annotations
 
 import pytest
 
-from continuum.adapters.verification import SecondModelConfig, parse_second_model_config
+from continuum.adapters.verification import (
+    SecondModelConfig,
+    _invoke_provider,
+    parse_second_model_config,
+)
 
 
 def test_an_already_built_config_passes_through() -> None:
@@ -146,3 +150,120 @@ def test_a_blank_or_non_string_primary_model_is_refused() -> None:
             ValueError, match="'primary_model' must be a non-empty string when provided"
         ):
             parse_second_model_config({"model": "m", "primary_model": bad})
+
+
+# --- _invoke_provider arms (#2223) ------------------------------------------ #
+
+
+def _fake_post_factory(calls: list, canned: dict):
+    """Stand-in for _http_post_json that records the call and returns canned."""
+
+    def _fake(url: str, payload: dict, *, headers: dict, timeout: float) -> dict:
+        calls.append(
+            {"url": url, "payload": payload, "headers": headers, "timeout": timeout}
+        )
+        return canned
+
+    return _fake
+
+
+def test_openai_without_an_api_key_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    config = SecondModelConfig(provider="openai", model="gpt-4o-mini")
+    with pytest.raises(RuntimeError, match="missing API key in OPENAI_API_KEY"):
+        _invoke_provider("is this safe?", config)
+
+
+def test_anthropic_without_an_api_key_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    config = SecondModelConfig(provider="anthropic", model="claude-haiku-4-5")
+    with pytest.raises(RuntimeError, match="missing API key in ANTHROPIC_API_KEY"):
+        _invoke_provider("is this safe?", config)
+
+
+def test_openai_success_returns_the_message_content(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    calls: list = []
+    monkeypatch.setattr(
+        "continuum.adapters.verification._http_post_json",
+        _fake_post_factory(
+            calls, {"choices": [{"message": {"content": "verdict: ok"}}]}
+        ),
+    )
+    config = SecondModelConfig(provider="openai", model="gpt-4o-mini")
+    assert _invoke_provider("is this safe?", config) == "verdict: ok"
+    assert calls[0]["url"] == "https://api.openai.com/v1/chat/completions"
+    assert calls[0]["headers"] == {"Authorization": "Bearer sk-test"}
+    assert calls[0]["payload"]["messages"] == [
+        {"role": "user", "content": "is this safe?"}
+    ]
+
+
+def test_anthropic_success_returns_the_first_text_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    calls: list = []
+    monkeypatch.setattr(
+        "continuum.adapters.verification._http_post_json",
+        _fake_post_factory(calls, {"content": [{"text": "yes, proceed"}]}),
+    )
+    config = SecondModelConfig(provider="anthropic", model="claude-haiku-4-5")
+    assert _invoke_provider("is this safe?", config) == "yes, proceed"
+    assert calls[0]["url"] == "https://api.anthropic.com/v1/messages"
+    assert calls[0]["headers"]["x-api-key"] == "sk-ant-test"
+
+
+def test_http_provider_without_an_endpoint_is_refused() -> None:
+    config = SecondModelConfig(provider="http", model="local-verifier")
+    with pytest.raises(RuntimeError, match="requires an 'endpoint' URL"):
+        _invoke_provider("is this safe?", config)
+
+
+def test_http_provider_sends_a_bearer_token_when_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VERIFIER_KEY", "tok-123")
+    calls: list = []
+    monkeypatch.setattr(
+        "continuum.adapters.verification._http_post_json",
+        _fake_post_factory(calls, {"ok": True}),
+    )
+    config = SecondModelConfig(
+        provider="http",
+        model="local-verifier",
+        endpoint="https://internal.example/v1/verify",
+        api_key_env="VERIFIER_KEY",
+    )
+    assert _invoke_provider("is this safe?", config) == {"ok": True}
+    assert calls[0]["url"] == "https://internal.example/v1/verify"
+    assert calls[0]["headers"] == {"Authorization": "Bearer tok-123"}
+
+
+def test_http_provider_sends_no_auth_header_without_a_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("VERIFIER_KEY", raising=False)
+    calls: list = []
+    monkeypatch.setattr(
+        "continuum.adapters.verification._http_post_json",
+        _fake_post_factory(calls, {"ok": True}),
+    )
+    config = SecondModelConfig(
+        provider="http",
+        model="local-verifier",
+        endpoint="https://internal.example/v1/verify",
+        api_key_env="VERIFIER_KEY",
+    )
+    assert _invoke_provider("is this safe?", config) == {"ok": True}
+    assert calls[0]["headers"] == {}
+
+
+def test_an_unknown_provider_is_refused() -> None:
+    config = SecondModelConfig(provider="weird", model="m")
+    with pytest.raises(ValueError, match="unsupported second_model provider: 'weird'"):
+        _invoke_provider("is this safe?", config)
