@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from continuum.checkpoint.diff import _RewindPreviewStorageView
 from continuum.models import (
     Component,
     ConstraintPin,
@@ -15,10 +16,14 @@ from continuum.models import (
     PendingWork,
     Progress,
     Provenance,
+    Run,
     SemanticState,
+    StateCheckpoint,
     StateStatus,
 )
 from continuum.state.diff import diff_states, render_diff
+from continuum.storage import RunNotFound
+from continuum.storage.sqlite import SQLiteStorage
 
 
 def make_state(**overrides: object) -> SemanticState:
@@ -179,3 +184,29 @@ def test_rendered_diff_uses_readable_sigils() -> None:
     assert "+ finding f81" in rendered
     assert "! decision d7" in rendered
     assert "+ external dependency dataset" in rendered
+
+
+# --- _RewindPreviewStorageView.get_run (issue #2273) -------------------------- #
+
+
+def _preview_view() -> _RewindPreviewStorageView:
+    """A preview view capped at a checkpoint of run_4821."""
+    store = SQLiteStorage(":memory:")
+    store.create_run(Run(run_id="run_4821", goal="Analyze 100 documents"))
+    state = make_state()
+    checkpoint = StateCheckpoint(run_id="run_4821", state=state)
+    return _RewindPreviewStorageView(store, "run_4821", checkpoint)
+
+
+def test_rewind_preview_get_run_returns_the_previewed_run() -> None:
+    view = _preview_view()
+    run = view.get_run("run_4821")
+    assert run.run_id == "run_4821"
+    assert run.goal == "Analyze 100 documents"
+
+
+def test_rewind_preview_get_run_refuses_any_other_run() -> None:
+    """The preview only ever shows the run it was capped at (#2273)."""
+    view = _preview_view()
+    with pytest.raises(RunNotFound, match="other-run"):
+        view.get_run("other-run")
