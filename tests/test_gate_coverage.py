@@ -82,6 +82,7 @@ def test_a_valid_minimal_registry_loads(tmp_path: Path) -> None:
     path = _write(tmp_path / "gate.json", {"tools": {"edit": {"key_template": "x-{id}"}}})
     assert load_gate_config(path) == {"edit": {"key_template": "x-{id}"}}
 
+
 # --- split_memory_key: cover the untested arms (#2327) ---------------------- #
 
 
