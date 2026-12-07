@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from continuum.checkpoint.diff import _RewindPreviewStorageView
+from continuum.checkpoint.diff import _RewindPreviewStorageView, _blocker_descriptions
 from continuum.models import (
     Component,
     ConstraintPin,
@@ -233,3 +233,26 @@ def test_rewind_preview_get_run_refuses_any_other_run() -> None:
     view = _preview_view()
     with pytest.raises(RunNotFound, match="other-run"):
         view.get_run("other-run")
+
+
+def test_blocker_descriptions_names_unsettled_authorizations() -> None:
+    """Each unsettled authorization is named with its approval id and sequence (#2376)."""
+    assert _blocker_descriptions(
+        {"unsettled_authorizations": [{"approval_id": "appr-1", "sequence": 7}]}
+    ) == ("unsettled authorization appr-1 at seq 7",)
+    assert _blocker_descriptions({"unsettled_authorizations": [{}]}) == (
+        "unsettled authorization ? at seq ?",
+    )
+
+
+def test_blocker_descriptions_names_depended_results() -> None:
+    """Each depended result is named with its action id, key and sequence (#2376)."""
+    assert _blocker_descriptions(
+        {"depended_results": [{"action_id": "act-1", "key": "k", "sequence": 3}]}
+    ) == ("depended result act-1 (k) at seq 3",)
+
+
+def test_blocker_descriptions_is_empty_for_a_clean_rationale() -> None:
+    """A rationale with no blockers describes nothing (#2376)."""
+    assert _blocker_descriptions({}) == ()
+    assert _blocker_descriptions({"uncertain_slots": []}) == ()
