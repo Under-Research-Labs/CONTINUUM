@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from continuum.checkpoint.diff import _RewindPreviewStorageView
@@ -22,7 +24,8 @@ from continuum.models import (
     StateStatus,
 )
 from continuum.state.diff import diff_states, render_diff
-from continuum.storage import RunNotFound
+from continuum.storage import RunNotFound, SQLiteStorage
+from continuum.storage.base import RunNotFound
 from continuum.storage.sqlite import SQLiteStorage
 
 
@@ -186,7 +189,27 @@ def test_rendered_diff_uses_readable_sigils() -> None:
     assert "+ external dependency dataset" in rendered
 
 
-# --- _RewindPreviewStorageView.get_run (issue #2273) -------------------------- #
+def test_rewind_preview_list_runs_returns_only_target_run_and_ignores_limit(tmp_path: Path) -> None:
+    db = str(tmp_path / "preview_list_runs.db")
+    with SQLiteStorage(db) as store:
+        target = store.create_run_started(Run(run_id="run_target", goal="target"))
+        store.create_run_started(Run(run_id="run_other", goal="other"))
+        cp = StateCheckpoint(run_id="run_target", state=make_state(run_id="run_target"))
+        view = _RewindPreviewStorageView(store, "run_target", cp)
+
+        assert view.list_runs() == (target,)
+        assert view.list_runs(limit=0) == (target,)
+        assert view.list_runs(limit=10) == (target,)
+
+
+def test_rewind_preview_list_runs_raises_when_target_run_missing(tmp_path: Path) -> None:
+    db = str(tmp_path / "preview_list_runs_missing.db")
+    with SQLiteStorage(db) as store:
+        cp = StateCheckpoint(run_id="run_missing", state=make_state(run_id="run_missing"))
+        view = _RewindPreviewStorageView(store, "run_missing", cp)
+
+        with pytest.raises(RunNotFound):
+            view.list_runs()
 
 
 def _preview_view() -> _RewindPreviewStorageView:
