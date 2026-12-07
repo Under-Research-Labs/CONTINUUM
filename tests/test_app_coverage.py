@@ -184,4 +184,6 @@ def test_run_drives_the_real_driver_to_a_clean_quit(tmp_path: Path) -> None:
 
     assert code == ExitCode.OK
     drawn = "\n".join(text for _, text in screen.lines)
-    assert "CONTINUUM" in drawn
+    # The splash is block-art (or spaced letters on a narrow screen), so
+    # the literal word never appears; the tagline is the stable marker.
+    assert "durable recovery for long-running agents" in drawn
