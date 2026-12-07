@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from continuum.events import Event, EventType
 from continuum.models import (
     Goal,
