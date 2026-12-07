@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from continuum.checkpoint.diff import _RewindPreviewStorageView, _blocker_descriptions
+from continuum.checkpoint.diff import _blocker_descriptions, _RewindPreviewStorageView
 from continuum.models import (
     Component,
     ConstraintPin,
@@ -24,7 +24,6 @@ from continuum.models import (
     StateStatus,
 )
 from continuum.state.diff import diff_states, render_diff
-from continuum.storage import RunNotFound, SQLiteStorage
 from continuum.storage.base import RunNotFound
 from continuum.storage.sqlite import SQLiteStorage
 
@@ -246,7 +245,8 @@ def test_blocker_descriptions_cover_authorizations_and_depended_results() -> Non
             {},
         ],
         "uncertain_slots": [
-            {"action_id": "action-2", "status": "uncertain", "sequence": 14}
+            {"action_id": "action-2", "status": "uncertain", "sequence": 14},
+            {},
         ],
     }
 
@@ -256,6 +256,7 @@ def test_blocker_descriptions_cover_authorizations_and_depended_results() -> Non
         "depended result action-1 (result-key) at seq 13",
         "depended result ? (?) at seq ?",
         "uncertain slot action-2 (uncertain) at seq 14",
+        "uncertain slot ? (?) at seq ?",
     )
 
 
