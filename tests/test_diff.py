@@ -24,6 +24,7 @@ from continuum.models import (
     StateStatus,
 )
 from continuum.state.diff import diff_states, render_diff
+from continuum.storage import RunNotFound, SQLiteStorage
 from continuum.storage.base import RunNotFound
 from continuum.storage.sqlite import SQLiteStorage
 
