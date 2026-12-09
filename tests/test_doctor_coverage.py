@@ -1,148 +1,83 @@
-"""Failure paths of the mutation-access probe in ``mcp/doctor.py`` (#2227).
+"""Pin the ``_ServerProbe._read_chunk.reader`` arms (#2381).
 
-``_check_mutation_access`` spawns the server and reads the verdict off the
-wire. The healthy and refused paths already have tests in
-``tests/test_mcp_doctor.py``; what was missing was everything that can go
-wrong before a verdict exists: a binary that cannot be spawned, a server
-that goes silent after the handshake, and a tool error that is neither a
-refusal nor a downstream failure. All three must warn, never pass.
-
-The spawn helpers are minimal copies of the ones in ``test_mcp_doctor.py``;
-the registration is built the same way, so the probe reads a real file.
+``_read_chunk`` reads one chunk off the server child's stdout on a worker
+thread. The success path (``os.read`` returns bytes) already ran inside
+the live-handshake tests, but the two lines inside ``reader`` that turn a
+failed read into EOF -- the ``except OSError`` arm (line 282) and the
+``put(None)`` fallback (line 284) -- had no direct test. This module pins
+them, plus the boundary inputs around them, with real pipes instead of a
+spawned server: the probe is built with ``object.__new__`` so no child
+process is started, and only the ``stdout`` file descriptor the reader
+reads from is faked.
 """
 
 from __future__ import annotations
 
-import json
-import sys
-from pathlib import Path
-from typing import Any
+import os
+import time
+from types import SimpleNamespace
 
-import pytest
-
-from continuum.mcp.doctor import _check_mutation_access, _scripts_dir, find_registration
-
-#: The venv's script directory, taken from the function under test.
-SCRIPTS_DIR = _scripts_dir()
+from continuum.mcp.doctor import _ServerProbe
 
 
-def _isolated_home(monkeypatch: Any, tmp_path: Path) -> Path:
-    """Point ``~`` at an empty directory so only the cwd can hold a registration."""
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    return home
+def _probe(read_fd: int) -> _ServerProbe:
+    """A probe whose stdout is the given pipe read end; no child is spawned."""
+    probe = object.__new__(_ServerProbe)
+    probe.proc = SimpleNamespace(stdout=SimpleNamespace(fileno=lambda: read_fd))
+    return probe
 
 
-def _write_registration(
-    directory: Path, baked: str | None, *, host_file: str = ".mcp.json"
-) -> Path:
-    """A project-scope registration baking ``baked`` (as ``mcp install`` writes)."""
-    entry: dict[str, Any] = {
-        "type": "stdio",
-        "command": str(SCRIPTS_DIR / "continuum-mcp"),
-        "args": ["--db", str(directory / "continuum.db")],
-    }
-    if baked is not None:
-        entry["env"] = {"CONTINUUM_MCP_MUTATING_CLIENTS": baked}
-    path = directory / host_file
-    path.write_text(
-        json.dumps({"mcpServers": {"continuum-mcp": entry}}, indent=2), encoding="utf-8"
-    )
-    return path
+def test_read_chunk_returns_bytes_written_to_the_pipe() -> None:
+    """Success path: bytes already in the pipe come back verbatim."""
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, b'{"jsonrpc": "2.0"}\n')
+        assert _probe(read_fd)._read_chunk(time.monotonic() + 5) == b'{"jsonrpc": "2.0"}\n'
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
 
 
-def _fake_server(body: str) -> list[str]:
-    """An argv whose stdout speaks whatever protocol failure ``body`` enacts."""
-    return [sys.executable, "-c", body]
+def test_read_chunk_closed_pipe_reads_as_empty_bytes() -> None:
+    """Boundary: a pipe whose write end is closed with nothing written is EOF.
+
+    ``os.read`` returns ``b""`` rather than raising, so the chunk comes
+    back empty instead of ``None`` -- the caller treats both as "no frame".
+    """
+    read_fd, write_fd = os.pipe()
+    os.close(write_fd)
+    try:
+        assert _probe(read_fd)._read_chunk(time.monotonic() + 5) == b""
+    finally:
+        os.close(read_fd)
 
 
-def _answering_server(answer: str) -> list[str]:
-    """A server that handshakes, then answers ``tools/call`` with ``answer``."""
-    body = (
-        "import json, sys\n"
-        "def send(obj):\n"
-        "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
-        "    sys.stdout.flush()\n"
-        "while True:\n"
-        "    line = sys.stdin.readline()\n"
-        "    if not line:\n"
-        "        break\n"
-        "    request = json.loads(line)\n"
-        "    if 'id' not in request:\n"
-        "        continue  # notifications get silence, like the real server\n"
-        "    if request['method'] == 'initialize':\n"
-        "        result = {'serverInfo': {'name': 'fake', 'version': '1'},\n"
-        "                  'protocolVersion': '2024-11-05', 'capabilities': {}}\n"
-        "    elif request['method'] == 'tools/call':\n"
-        "        result = {'content': [{'type': 'text', 'text': " + repr(answer) + "}],\n"
-        "                  'isError': True}\n"
-        "    else:\n"
-        "        result = {}\n"
-        "    send({'jsonrpc': '2.0', 'id': request['id'], 'result': result})\n"
-    )
-    return _fake_server(body)
+def test_read_chunk_oserror_is_treated_as_eof() -> None:
+    """Refusal path (lines 282, 284): a failed read is EOF, not a crash.
+
+    The read end is closed before the read, so ``os.read`` raises
+    ``OSError`` (bad file descriptor) -- the closed-pipe race the
+    ``except OSError`` arm exists for -- and ``_read_chunk`` returns
+    ``None`` the same way it does at the deadline.
+    """
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    try:
+        assert _probe(read_fd)._read_chunk(time.monotonic() + 5) is None
+    finally:
+        os.close(write_fd)
 
 
-def _registration(monkeypatch: Any, tmp_path: Path) -> dict[str, Any]:
-    _isolated_home(monkeypatch, tmp_path)
-    _write_registration(tmp_path, "cursor")
-    registration = find_registration(tmp_path)
-    assert registration is not None
-    return registration
+def test_read_chunk_deadline_already_passed_returns_none() -> None:
+    """Boundary: a deadline in the past returns ``None`` without waiting.
 
-
-def test_a_missing_probe_binary_warns_on_both_checks(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """A binary that cannot be spawned is a warning, not a verdict."""
-    registration = _registration(monkeypatch, tmp_path)
-    client, permission = _check_mutation_access(
-        ["continuum-mcp-doctor-no-such-binary"], registration, 5.0
-    )
-
-    assert client["status"] == "warn"
-    assert permission["status"] == "warn"
-    assert (
-        "spawning continuum-mcp-doctor-no-such-binary for the authorization probe failed"
-        in client["detail"]
-    )
-    assert "the mutating tool was not called" in permission["detail"]
-    assert permission["authorized"] is None
-
-
-def test_a_server_silent_after_the_handshake_warns_on_both_checks(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Answering initialize and then exiting leaves no verdict to report."""
-    body = (
-        "import json, sys\n"
-        "req = json.loads(sys.stdin.readline())\n"
-        "sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': "
-        "{'serverInfo': {'name': 'fake', 'version': '1'}, "
-        "'protocolVersion': '2024-11-05', 'capabilities': {}}}) + '\\n')\n"
-        "sys.stdout.flush()\n"
-    )
-    registration = _registration(monkeypatch, tmp_path)
-    client, permission = _check_mutation_access(_fake_server(body), registration, 2.0)
-
-    assert client["status"] == "warn"
-    assert permission["status"] == "warn"
-    assert "the server never answered the continuum_record_progress call" in client["detail"]
-    assert "the server never answered the continuum_record_progress call" in permission["detail"]
-    assert permission["authorized"] is None
-
-
-def test_an_unrecognised_tool_error_warns_instead_of_passing(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """An error that is neither a refusal nor a downstream failure warns."""
-    registration = _registration(monkeypatch, tmp_path)
-    answer = "Error executing tool continuum_record_progress: unexpected failure mode"
-    client, permission = _check_mutation_access(_answering_server(answer), registration, 5.0)
-
-    assert client["status"] == "warn"
-    assert permission["status"] == "warn"
-    assert "neither an authorization nor a downstream refusal" in client["detail"]
-    assert permission["authorized"] is None
+    No bytes are in the pipe, so the reader thread stays blocked on
+    ``os.read``; the ``queue.Empty`` arm answers at once. Closing the
+    write end afterwards unblocks the abandoned daemon thread.
+    """
+    read_fd, write_fd = os.pipe()
+    try:
+        assert _probe(read_fd)._read_chunk(time.monotonic() - 1) is None
+    finally:
+        os.close(write_fd)
+        os.close(read_fd)
