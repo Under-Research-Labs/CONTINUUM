@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
 from continuum.mcp.doctor import _check_mutation_access, _scripts_dir, find_registration
 
 #: The venv's script directory, taken from the function under test.
@@ -75,9 +76,7 @@ def _answering_server(answer: str) -> list[str]:
         "        result = {'serverInfo': {'name': 'fake', 'version': '1'},\n"
         "                  'protocolVersion': '2024-11-05', 'capabilities': {}}\n"
         "    elif request['method'] == 'tools/call':\n"
-        "        result = {'content': [{'type': 'text', 'text': "
-        + repr(answer)
-        + "}],\n"
+        "        result = {'content': [{'type': 'text', 'text': " + repr(answer) + "}],\n"
         "                  'isError': True}\n"
         "    else:\n"
         "        result = {}\n"
@@ -130,14 +129,8 @@ def test_a_server_silent_after_the_handshake_warns_on_both_checks(
 
     assert client["status"] == "warn"
     assert permission["status"] == "warn"
-    assert (
-        "the server never answered the continuum_record_progress call"
-        in client["detail"]
-    )
-    assert (
-        "the server never answered the continuum_record_progress call"
-        in permission["detail"]
-    )
+    assert "the server never answered the continuum_record_progress call" in client["detail"]
+    assert "the server never answered the continuum_record_progress call" in permission["detail"]
     assert permission["authorized"] is None
 
 
@@ -147,9 +140,7 @@ def test_an_unrecognised_tool_error_warns_instead_of_passing(
     """An error that is neither a refusal nor a downstream failure warns."""
     registration = _registration(monkeypatch, tmp_path)
     answer = "Error executing tool continuum_record_progress: unexpected failure mode"
-    client, permission = _check_mutation_access(
-        _answering_server(answer), registration, 5.0
-    )
+    client, permission = _check_mutation_access(_answering_server(answer), registration, 5.0)
 
     assert client["status"] == "warn"
     assert permission["status"] == "warn"
