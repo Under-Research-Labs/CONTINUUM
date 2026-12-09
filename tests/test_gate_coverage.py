@@ -228,8 +228,7 @@ def test_second_model_bad_temperature_denies_gate_as_config_error(tmp_path: Path
     )
     assert verdict.allow is False
     assert verdict.reason == (
-        "gate configuration error: second_model: 'temperature' must be finite "
-        "and in [0.0, 2.0]"
+        "gate configuration error: second_model: 'temperature' must be finite and in [0.0, 2.0]"
     )
     assert verdict.consensus is None
 
@@ -254,8 +253,7 @@ def test_verifier_value_error_is_unavailable_not_config_error(tmp_path: Path) ->
     )
     assert verdict.allow is False
     assert verdict.reason == (
-        "SECOND_MODEL_UNAVAILABLE: second-model unavailable (fail_closed): "
-        "verifier exploded"
+        "SECOND_MODEL_UNAVAILABLE: second-model unavailable (fail_closed): verifier exploded"
     )
     assert verdict.consensus is not None
     assert verdict.consensus.agreed is False
