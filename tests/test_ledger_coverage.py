@@ -24,6 +24,7 @@ from contextlib import contextmanager
 from typing import Any
 
 import pytest
+
 from continuum.actions.idempotency import idempotency_key
 from continuum.actions.ledger import ActionLedger, ActionOutcome
 from continuum.events import EventType
@@ -32,9 +33,7 @@ from continuum.storage import SQLiteStorage
 
 
 @contextmanager
-def _noop_atomic_claim(
-    run_id: str | None = None, key: str | None = None
-) -> Iterator[None]:
+def _noop_atomic_claim(run_id: str | None = None, key: str | None = None) -> Iterator[None]:
     """The ``Storage`` base-class default: resolve and append with no transaction."""
     yield
 
@@ -97,9 +96,7 @@ def _run_race(
     thread_a.start()
     thread_a.join(timeout=60)
     thread_b.join(timeout=60)
-    assert not thread_a.is_alive() and not thread_b.is_alive(), (
-        "claim workers deadlocked"
-    )
+    assert not thread_a.is_alive() and not thread_b.is_alive(), "claim workers deadlocked"
     return results["b"]
 
 
