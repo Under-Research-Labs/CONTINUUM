@@ -14,6 +14,7 @@ import io
 import json
 
 import pytest
+
 from continuum.cli import ExitCode
 from continuum.cli.main import cmd_health
 from continuum.events import EventType
