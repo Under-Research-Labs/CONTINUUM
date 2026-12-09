@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from continuum.checkpoint import CheckpointManager
 from continuum.events import EventType
 from continuum.mcp.authz import CONFIRM_ENV_VAR, AuthorizationPolicy
 from continuum.mcp.server import ContinuumMCP, _append_projectable, build_server
@@ -121,6 +122,7 @@ def test_read_body_bounded_refuses_chunked_encoding(handler_class: Any) -> None:
 
 
 # --- continuum_recovery_advisory failure arms (#2230) ----------------------- #
+# --- continuum_restore recovery-anchor arms (#2228) ------------------------- #
 
 
 @pytest.fixture(autouse=True)
@@ -234,6 +236,64 @@ async def test_advisory_marks_fatigue_unavailable_when_its_probe_fails(
         "status": "unavailable",
         "error": "fatigue store down",
     }
+
+
+async def test_restore_refuses_a_recovery_anchor_combined_with_a_target(
+    server_ctx: tuple[Any, Any],
+) -> None:
+    """`to_recovery_anchor` and `target` name two different anchors."""
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    server, _ = server_ctx
+    await _seed_run(server)
+    with pytest.raises(ToolError, match="cannot be combined"):
+        await server.call_tool(
+            "continuum_restore",
+            {
+                "run_id": "run_1",
+                "reason": "test",
+                "target": "cp_x",
+                "to_recovery_anchor": True,
+            },
+            context=_ctx(TEST_CLIENT),
+        )
+
+
+@pytest.mark.asyncio
+async def test_restore_without_a_recovery_anchor_is_refused(
+    server_ctx: tuple[Any, Any],
+) -> None:
+    """A run with no RECOVERY-trigger checkpoint has no recovery anchor."""
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    server, _ = server_ctx
+    await _seed_run(server)
+    with pytest.raises(ToolError, match="has no recovery anchor"):
+        await server.call_tool(
+            "continuum_restore",
+            {"run_id": "run_1", "reason": "test", "to_recovery_anchor": True},
+            context=_ctx(TEST_CLIENT),
+        )
+
+
+@pytest.mark.asyncio
+async def test_restore_to_the_recovery_anchor_uses_its_sequence(
+    server_ctx: tuple[Any, Any],
+) -> None:
+    """The restore anchors on the latest RECOVERY checkpoint's sequence."""
+    server, ctx = server_ctx
+    await _seed_run(server)
+    checkpoint = CheckpointManager(ctx.storage).checkpoint_on_recovery("run_1")
+
+    payload = await _call(
+        server,
+        "continuum_restore",
+        run_id="run_1",
+        reason="test",
+        to_recovery_anchor=True,
+    )
+
+    assert payload["anchor_sequence"] == checkpoint.state.source_sequence
 
 
 # --------------------------------------------------------------------------- #
