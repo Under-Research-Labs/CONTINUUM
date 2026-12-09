@@ -456,9 +456,7 @@ def test_action_record_without_an_action_dict_is_skipped(db_path: str) -> None:
     """A raw ACTION_RECORDED event without a nested action must not crash."""
     with SQLiteStorage(db_path) as store:
         store.create_run(Run(run_id="run_1", goal="g"))
-        store.append_event(
-            "run_1", EventType.ACTION_RECORDED, {"key": "k-x", "status": "started"}
-        )
+        store.append_event("run_1", EventType.ACTION_RECORDED, {"key": "k-x", "status": "started"})
         report = build_policy_review(store, "run_1")
     assert report["side_effect_actions"] == []
 
