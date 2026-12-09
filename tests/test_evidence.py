@@ -28,6 +28,7 @@ from continuum.evidence import (
     ebpf_collector_available,
     resolve_artifact_path,
 )
+from continuum.evidence import ReconcilerConfigError as ProbeConfigError
 from continuum.models import Action, ActionStatus, Origin, Run
 from continuum.otel import record_span
 from continuum.reconcilers import ReconcilerConfigError, load_reconcilers
@@ -609,6 +610,6 @@ def test_detect_discrepancies_skips_an_unresolvable_artifact_check(db: str, tmp_
 def test_build_probe_refuses_an_unknown_type(db: str) -> None:
     with (
         SQLiteStorage(db) as store,
-        pytest.raises(ReconcilerConfigError, match="unknown probe type 'unknown'"),
+        pytest.raises(ProbeConfigError, match="unknown probe type 'unknown'"),
     ):
         build_probe({"type": "unknown"}, store, "run_1")
