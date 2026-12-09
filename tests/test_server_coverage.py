@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
+
 from continuum.mcp.authz import CONFIRM_ENV_VAR, AuthorizationPolicy
 from continuum.mcp.server import build_server
 from continuum.serve.server import MAX_SIDECAR_BODY_BYTES, SidecarHTTP, SidecarServer
@@ -130,9 +131,7 @@ def server_ctx() -> Iterator[tuple[Any, Any]]:
     from continuum.storage import SQLiteStorage
 
     storage = SQLiteStorage(":memory:")
-    server, ctx = build_server(
-        storage=storage, policy=AuthorizationPolicy([TEST_CLIENT])
-    )
+    server, ctx = build_server(storage=storage, policy=AuthorizationPolicy([TEST_CLIENT]))
     yield server, ctx
     ctx.close()
 
