@@ -159,9 +159,7 @@ def _make_append_race(
 
 def test_append_projectable_appends_on_first_try(mcp_ctx: ContinuumMCP) -> None:
     """The success path commits the candidate and returns its projection (#2383)."""
-    state, event = _append_projectable(
-        mcp_ctx, "run-1", EventType.TASK_UPDATED, _PROGRESS_PAYLOAD
-    )
+    state, event = _append_projectable(mcp_ctx, "run-1", EventType.TASK_UPDATED, _PROGRESS_PAYLOAD)
     assert state.progress.completed == 20
     assert state.progress.total == 100
     assert event.sequence == 2
@@ -173,9 +171,7 @@ def test_append_projectable_retries_after_one_concurrent_write(
 ) -> None:
     """One lost race is retried and the second attempt lands (#2383)."""
     attempts = _make_append_race(mcp_ctx, monkeypatch, fail_times=1)
-    state, event = _append_projectable(
-        mcp_ctx, "run-1", EventType.TASK_UPDATED, _PROGRESS_PAYLOAD
-    )
+    state, event = _append_projectable(mcp_ctx, "run-1", EventType.TASK_UPDATED, _PROGRESS_PAYLOAD)
     assert state.progress.completed == 20
     assert event.sequence == 2
     assert attempts["count"] == 2
@@ -198,9 +194,7 @@ def test_append_projectable_single_attempt_raises_after_one_loss(
     """With ``attempts=1`` a single lost race is already the last one (#2383)."""
     attempts = _make_append_race(mcp_ctx, monkeypatch, fail_times=99)
     with pytest.raises(ValueError, match="lost the race 1 times"):
-        _append_projectable(
-            mcp_ctx, "run-1", EventType.TASK_UPDATED, _PROGRESS_PAYLOAD, attempts=1
-        )
+        _append_projectable(mcp_ctx, "run-1", EventType.TASK_UPDATED, _PROGRESS_PAYLOAD, attempts=1)
     assert attempts["count"] == 1
 
 
@@ -209,7 +203,5 @@ def test_append_projectable_zero_attempts_hits_the_unreachable_arm(
 ) -> None:
     """``attempts=0`` never enters the loop, so the guard after it fires (#2383)."""
     with pytest.raises(AssertionError, match="unreachable"):
-        _append_projectable(
-            mcp_ctx, "run-1", EventType.TASK_UPDATED, _PROGRESS_PAYLOAD, attempts=0
-        )
+        _append_projectable(mcp_ctx, "run-1", EventType.TASK_UPDATED, _PROGRESS_PAYLOAD, attempts=0)
     assert len(list(mcp_ctx.storage.read_all_events("run-1"))) == 1
