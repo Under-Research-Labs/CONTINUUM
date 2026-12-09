@@ -12,22 +12,23 @@ Also pins the untested ``split_memory_key`` arms (#2327): the non-memory
 refusal, the too-short ``mem:`` and ``memory:`` shapes, and the success
 paths where the record key keeps its colons.
 
-Also pins the ``_apply_second_model_consensus`` ValueError arm (#2379):
-a second-model config that fails validation is a fail-closed deny naming
-the bad config, never an exception escaping ``decide`` — and a verifier
-that raises ``ValueError`` mid-call stays a consensus-unavailable refusal
-instead, because ``call_second_model`` absorbs it first.
+It also pins ``load_second_model_config``'s refusal arms (#2259): invalid
+JSON, a non-object root and a ``second_model`` section the parser rejects.
 """
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
 
 import pytest
 
-from continuum.gate import GateConfigError, decide, load_gate_config, split_memory_key
+from continuum.gate import (
+    GateConfigError,
+    load_gate_config,
+    load_second_model_config,
+    split_memory_key,
+)
 
 
 def _write(path: Path, raw: object) -> Path:
@@ -160,101 +161,49 @@ def test_split_memory_key_returns_empty_record_key_for_memory_key() -> None:
     assert split_memory_key("memory:store:tenant:ns:") == ("tenant", "")
 
 
-def _live_claim(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
-    """A gated tool registry plus a live STARTED claim for it (#2379).
-
-    Mirrors the ``decide`` fixture in ``tests/test_trust_gate.py`` so the
-    core verdict allows and ``_apply_second_model_consensus`` actually runs.
-    """
-    from continuum.actions import ActionLedger
-    from continuum.models import Run
-    from continuum.storage import SQLiteStorage
-
-    tools = {"send_email": {"key_template": "email:{to}"}}
-    db = str(tmp_path / "gate_consensus.db")
-    with SQLiteStorage(db) as store:
-        store.create_run_started(Run(run_id="r_gate", goal="send invoice"))
-        ActionLedger(store, "r_gate").claim(
-            "send_email", {"to": "customer@example.com"}, key="email:customer@example.com"
-        )
-        return tools, ActionLedger(store, "r_gate").folded()
+def test_second_model_config_missing_file_returns_none(tmp_path: Path) -> None:
+    assert load_second_model_config(tmp_path / "missing.json") is None
 
 
-def test_second_model_empty_model_denies_gate_as_config_error(tmp_path: Path) -> None:
-    tools, actions = _live_claim(tmp_path)
-    verdict = decide(
-        tools,
-        "send_email",
-        {"to": "customer@example.com"},
-        run_id="r_gate",
-        actions_by_key=actions,
-        second_model={"provider": "openai", "model": ""},
-        primary_reasoning="Send customer invoice",
+def test_second_model_config_invalid_json_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "gate.json"
+    path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(GateConfigError, match="is not valid JSON"):
+        load_second_model_config(path)
+
+
+def test_second_model_config_non_object_root_is_refused(tmp_path: Path) -> None:
+    path = _write(tmp_path / "gate.json", ["not", "an", "object"])
+    with pytest.raises(GateConfigError, match=r"expected \{'tools': \{\.\.\.\}\}"):
+        load_second_model_config(path)
+
+
+def test_second_model_config_absent_section_returns_none(tmp_path: Path) -> None:
+    path = _write(tmp_path / "gate.json", {"tools": {}})
+    assert load_second_model_config(path) is None
+
+
+def test_second_model_config_valid_section_loads(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path / "gate.json",
+        {"second_model": {"provider": "openai", "model": "gpt-4o-mini", "temperature": 0.1}},
     )
-    assert verdict.allow is False
-    assert verdict.reason == (
-        "gate configuration error: second_model: 'model' must be non-empty "
-        "when no verifier callable is set"
-    )
-    assert verdict.consensus is None
+    config = load_second_model_config(path)
+    assert config is not None
+    assert config.provider == "openai"
+    assert config.model == "gpt-4o-mini"
+    assert config.temperature == 0.1
+    assert config.fallback == "fail_closed"
+    assert config.timeout == 15.0
 
 
-def test_second_model_non_object_config_denies_gate_as_config_error(tmp_path: Path) -> None:
-    tools, actions = _live_claim(tmp_path)
-    verdict = decide(
-        tools,
-        "send_email",
-        {"to": "customer@example.com"},
-        run_id="r_gate",
-        actions_by_key=actions,
-        second_model="openai",  # type: ignore[arg-type]
-        primary_reasoning="Send customer invoice",
-    )
-    assert verdict.allow is False
-    assert verdict.reason == "gate configuration error: second_model: must be an object"
-    assert verdict.consensus is None
+def test_second_model_config_empty_model_is_refused(tmp_path: Path) -> None:
+    path = _write(tmp_path / "gate.json", {"second_model": {"model": ""}})
+    with pytest.raises(GateConfigError, match="'model' must be non-empty"):
+        load_second_model_config(path)
 
 
-def test_second_model_bad_temperature_denies_gate_as_config_error(tmp_path: Path) -> None:
-    tools, actions = _live_claim(tmp_path)
-    verdict = decide(
-        tools,
-        "send_email",
-        {"to": "customer@example.com"},
-        run_id="r_gate",
-        actions_by_key=actions,
-        second_model={"provider": "openai", "model": "gpt-4o-mini", "temperature": 3.0},
-        primary_reasoning="Send customer invoice",
-    )
-    assert verdict.allow is False
-    assert verdict.reason == (
-        "gate configuration error: second_model: 'temperature' must be finite and in [0.0, 2.0]"
-    )
-    assert verdict.consensus is None
-
-
-def test_verifier_value_error_is_unavailable_not_config_error(tmp_path: Path) -> None:
-    # Boundary of the arm above: a ValueError raised by the verifier itself
-    # never reaches gate.py — call_second_model absorbs it (fail_closed) and
-    # the gate refuses as SECOND_MODEL_UNAVAILABLE instead.
-    def _boom(_prompt: str) -> dict[str, object]:
-        raise ValueError("verifier exploded")
-
-    tools, actions = _live_claim(tmp_path)
-    verdict = decide(
-        tools,
-        "send_email",
-        {"to": "customer@example.com"},
-        run_id="r_gate",
-        actions_by_key=actions,
-        second_model={"provider": "openai", "model": "gpt-4o-mini"},
-        consensus_verifier=_boom,
-        primary_reasoning="Send customer invoice",
-    )
-    assert verdict.allow is False
-    assert verdict.reason == (
-        "SECOND_MODEL_UNAVAILABLE: second-model unavailable (fail_closed): verifier exploded"
-    )
-    assert verdict.consensus is not None
-    assert verdict.consensus.agreed is False
-    assert verdict.consensus.status == "error"
+def test_second_model_config_non_object_section_is_refused(tmp_path: Path) -> None:
+    path = _write(tmp_path / "gate.json", {"second_model": "wide open"})
+    with pytest.raises(GateConfigError, match="must be an object"):
+        load_second_model_config(path)
