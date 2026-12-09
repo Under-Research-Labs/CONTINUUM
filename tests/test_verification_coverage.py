@@ -159,9 +159,7 @@ def _fake_post_factory(calls: list, canned: dict):
     """Stand-in for _http_post_json that records the call and returns canned."""
 
     def _fake(url: str, payload: dict, *, headers: dict, timeout: float) -> dict:
-        calls.append(
-            {"url": url, "payload": payload, "headers": headers, "timeout": timeout}
-        )
+        calls.append({"url": url, "payload": payload, "headers": headers, "timeout": timeout})
         return canned
 
     return _fake
@@ -190,17 +188,13 @@ def test_openai_success_returns_the_message_content(
     calls: list = []
     monkeypatch.setattr(
         "continuum.adapters.verification._http_post_json",
-        _fake_post_factory(
-            calls, {"choices": [{"message": {"content": "verdict: ok"}}]}
-        ),
+        _fake_post_factory(calls, {"choices": [{"message": {"content": "verdict: ok"}}]}),
     )
     config = SecondModelConfig(provider="openai", model="gpt-4o-mini")
     assert _invoke_provider("is this safe?", config) == "verdict: ok"
     assert calls[0]["url"] == "https://api.openai.com/v1/chat/completions"
     assert calls[0]["headers"] == {"Authorization": "Bearer sk-test"}
-    assert calls[0]["payload"]["messages"] == [
-        {"role": "user", "content": "is this safe?"}
-    ]
+    assert calls[0]["payload"]["messages"] == [{"role": "user", "content": "is this safe?"}]
 
 
 def test_anthropic_success_returns_the_first_text_block(
