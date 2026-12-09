@@ -219,9 +219,7 @@ def test_otel_span_settles_from_completed_span_after_earlier_failed_span(
         assert "span_success" in resolution.note
 
 
-def test_otel_span_declines_an_action_with_no_claim_event(
-    db: str, tmp_path: Path
-) -> None:
+def test_otel_span_declines_an_action_with_no_claim_event(db: str, tmp_path: Path) -> None:
     """A matching span settles nothing when the action was never claimed.
 
     Without an ACTION_RECORDED event there is no "after the claim" to search
@@ -247,9 +245,7 @@ def test_otel_span_declines_an_action_with_no_claim_event(
     assert probe.resolve(action) is None
 
 
-def test_otel_span_skips_non_tool_events_after_the_claim(
-    db: str, tmp_path: Path
-) -> None:
+def test_otel_span_skips_non_tool_events_after_the_claim(db: str, tmp_path: Path) -> None:
     """Events that are neither completed nor failed spans are skipped.
 
     A tool call recorded after the claim but not yet completed must not stop
@@ -280,9 +276,7 @@ def test_otel_span_skips_non_tool_events_after_the_claim(
     assert "span_after" in resolution.note
 
 
-def test_otel_span_ignores_only_non_tool_events_after_the_claim(
-    db: str, tmp_path: Path
-) -> None:
+def test_otel_span_ignores_only_non_tool_events_after_the_claim(db: str, tmp_path: Path) -> None:
     """Non-tool events alone after the claim are not evidence of anything."""
     target = tmp_path / "out.txt"
     claim(db, "write_file", target)
