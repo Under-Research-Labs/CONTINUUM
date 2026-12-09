@@ -4135,7 +4135,6 @@ def test_match_route_unknown_closed_and_foreign_lookup_exception() -> None:
     assert "no ledger claim" in d_foreign_err.reason
 
 
-
 @pytest.mark.parametrize(
     "payload",
     [
@@ -4145,9 +4144,7 @@ def test_match_route_unknown_closed_and_foreign_lookup_exception() -> None:
         {"upstreams": 3},  # a number, not a list
     ],
 )
-def test_load_gateway_config_rejects_a_non_list_upstreams(
-    tmp_path: Path, payload: object
-) -> None:
+def test_load_gateway_config_rejects_a_non_list_upstreams(tmp_path: Path, payload: object) -> None:
     """``upstreams`` must be a list; anything else is refused, not guessed (#2380)."""
     p = tmp_path / "gateway.json"
     p.write_text(json.dumps(payload))
@@ -4196,9 +4193,7 @@ def test_load_gateway_config_requires_a_tenant_in_memory_templates(
             }
         )
     )
-    with pytest.raises(
-        GatewayConfigError, match=r"missing required placeholder\(s\): tenant"
-    ):
+    with pytest.raises(GatewayConfigError, match=r"missing required placeholder\(s\): tenant"):
         load_gateway_config(bad_cfg)
 
 
