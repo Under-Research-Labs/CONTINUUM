@@ -2,6 +2,8 @@
 
 The four acceptance criteria, against the real ledger and the real event log:
 
+
+
 1. a crash between intercept and complete is settled by an otel_span probe,
    citing span ids;
 2. an artifact_check probe proves occurred=false for a claimed-but-absent write;
@@ -221,6 +223,80 @@ def test_otel_span_settles_from_completed_span_after_earlier_failed_span(
         assert resolution is not None
         assert resolution.occurred is True
         assert "span_success" in resolution.note
+
+
+def test_otel_span_declines_an_action_with_no_claim_event(db: str, tmp_path: Path) -> None:
+    """A matching span settles nothing when the action was never claimed.
+
+    Without an ACTION_RECORDED event there is no "after the claim" to search
+    and no provenance to cite, so resolve declines even though a span for the
+    same tool and path is in the log.
+    """
+    target = tmp_path / "out.txt"
+    with SQLiteStorage(db) as store:
+        record_span(
+            store,
+            "execute_tool",
+            {"gen_ai.tool.name": "write_file", "file_path": str(target)},
+            span_id="span_orphan",
+        )
+
+    probe = OtelSpanReconciler(SQLiteStorage(db), "run_1")
+    action = Action(
+        action_id="action_never_claimed",
+        run_id="run_1",
+        action_type="write_file",
+        arguments={"path": str(target)},
+    )
+    assert probe.resolve(action) is None
+
+
+def test_otel_span_skips_non_tool_events_after_the_claim(db: str, tmp_path: Path) -> None:
+    """Events that are neither completed nor failed spans are skipped.
+
+    A tool call recorded after the claim but not yet completed must not stop
+    the search: the later completed span still settles the action.
+    """
+    target = tmp_path / "out.txt"
+    claim(db, "write_file", target)
+    with SQLiteStorage(db) as store:
+        store.append_event(
+            "run_1",
+            EventType.TOOL_CALLED,
+            {"tool": "write_file", "path": str(target)},
+        )
+        record_span(
+            store,
+            "execute_tool",
+            {"gen_ai.tool.name": "write_file", "file_path": str(target)},
+            span_id="span_after",
+            trace_id="trace_after",
+        )
+
+    probe = OtelSpanReconciler(SQLiteStorage(db), "run_1")
+    with SQLiteStorage(db) as store:
+        action = ActionLedger(store, "run_1").pending()[0]
+        resolution = probe.resolve(action)
+    assert resolution is not None
+    assert resolution.occurred is True
+    assert "span_after" in resolution.note
+
+
+def test_otel_span_ignores_only_non_tool_events_after_the_claim(db: str, tmp_path: Path) -> None:
+    """Non-tool events alone after the claim are not evidence of anything."""
+    target = tmp_path / "out.txt"
+    claim(db, "write_file", target)
+    with SQLiteStorage(db) as store:
+        store.append_event(
+            "run_1",
+            EventType.TOOL_CALLED,
+            {"tool": "write_file", "path": str(target)},
+        )
+
+    probe = OtelSpanReconciler(SQLiteStorage(db), "run_1")
+    with SQLiteStorage(db) as store:
+        action = ActionLedger(store, "run_1").pending()[0]
+        assert probe.resolve(action) is None
 
 
 # --- AC2: artifact_check proves absence ----------------------------------- #
