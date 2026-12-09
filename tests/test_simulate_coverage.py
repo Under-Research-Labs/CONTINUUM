@@ -197,9 +197,7 @@ def test_parse_repair_plan_reads_a_nested_plan_list() -> None:
 
 
 def test_parse_repair_plan_refuses_a_nested_plan_of_the_wrong_shape() -> None:
-    with pytest.raises(
-        ValueError, match=r"plan\['plan'\] must be a list or object with 'steps'"
-    ):
+    with pytest.raises(ValueError, match=r"plan\['plan'\] must be a list or object with 'steps'"):
         parse_repair_plan({"plan": "junk"})
 
 
