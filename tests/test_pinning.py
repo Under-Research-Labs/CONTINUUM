@@ -254,18 +254,12 @@ def test_normalize_pinning_accepts_none_as_empty() -> None:
 
 
 def test_normalize_pinning_rejects_a_non_mapping() -> None:
-    with pytest.raises(
-        ValueError, match="pinning must be an object of key -> short string"
-    ):
+    with pytest.raises(ValueError, match="pinning must be an object of key -> short string"):
         normalize_pinning(["prompt_sha256"])  # type: ignore[arg-type]
-    with pytest.raises(
-        ValueError, match="pinning must be an object of key -> short string"
-    ):
+    with pytest.raises(ValueError, match="pinning must be an object of key -> short string"):
         normalize_pinning("prompt_sha256")  # type: ignore[arg-type]
 
 
 def test_normalize_pinning_drops_an_empty_string_value() -> None:
     assert normalize_pinning({"prompt_sha256": ""}) == {}
-    assert normalize_pinning({"prompt_sha256": "abc", "model_id": ""}) == {
-        "prompt_sha256": "abc"
-    }
+    assert normalize_pinning({"prompt_sha256": "abc", "model_id": ""}) == {"prompt_sha256": "abc"}
