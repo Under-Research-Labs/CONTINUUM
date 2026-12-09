@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
 from continuum.actions.ledger import ActionLedger
 from continuum.models import ActionStatus, Run
 from continuum.storage import SQLiteStorage
@@ -66,12 +67,8 @@ def test_reconcile_batch_handles_naive_parked_timestamps(
     store, ledger, key = _parked_ledger(tmp_path)
     parked = fatigue_mod._open_parked_events(list(store.read_all_events("run_1")))
     assert len(parked) == 1
-    naive = parked[0].model_copy(
-        update={"timestamp": parked[0].timestamp.replace(tzinfo=None)}
-    )
-    monkeypatch.setattr(
-        "continuum.recovery.fatigue._open_parked_events", lambda events: [naive]
-    )
+    naive = parked[0].model_copy(update={"timestamp": parked[0].timestamp.replace(tzinfo=None)})
+    monkeypatch.setattr("continuum.recovery.fatigue._open_parked_events", lambda events: [naive])
     monkeypatch.setattr("continuum.recovery.fatigue._payload", lambda ev: {"key": key})
     monkeypatch.setattr(
         "continuum.actions.ledger.utcnow",
