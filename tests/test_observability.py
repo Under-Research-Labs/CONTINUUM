@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+
 from continuum.checkpoint.manager import RestoredRun
 from continuum.environment.diff import EnvironmentDiff
 from continuum.models import (
