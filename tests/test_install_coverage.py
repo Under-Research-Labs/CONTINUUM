@@ -54,9 +54,7 @@ def test_verify_sdk_timeout_reports_probe_timed_out(
     """A hanging probe reports the timeout instead of hanging the install."""
     seen = _fake_run(
         monkeypatch,
-        subprocess.TimeoutExpired(
-            cmd=[sys.executable, "-c", "import mcp"], timeout=0.5
-        ),
+        subprocess.TimeoutExpired(cmd=[sys.executable, "-c", "import mcp"], timeout=0.5),
     )
 
     assert mcp_install.verify_sdk("script", timeout=0.5) == (
@@ -71,9 +69,7 @@ def test_verify_sdk_timeout_for_module_form_imports_continuum_too(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The module form probes ``continuum.mcp`` as well, then times out the same."""
-    seen = _fake_run(
-        monkeypatch, subprocess.TimeoutExpired(cmd=["python", "-c", "x"], timeout=0.5)
-    )
+    seen = _fake_run(monkeypatch, subprocess.TimeoutExpired(cmd=["python", "-c", "x"], timeout=0.5))
 
     assert mcp_install.verify_sdk("module", timeout=0.5) == (
         False,
