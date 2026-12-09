@@ -26,6 +26,7 @@ from contextlib import contextmanager
 from typing import Any
 
 import pytest
+
 from continuum.actions.ledger import ActionLedger
 from continuum.events import EventType
 from continuum.models import ActionStatus, Run
@@ -34,9 +35,7 @@ from continuum.storage.base import ConcurrentWriteError
 
 
 @contextmanager
-def _noop_atomic_claim(
-    run_id: str | None = None, key: str | None = None
-) -> Iterator[None]:
+def _noop_atomic_claim(run_id: str | None = None, key: str | None = None) -> Iterator[None]:
     """The ``Storage`` base-class default: resolve and append with no transaction."""
     yield
 
@@ -57,9 +56,7 @@ def two_workers(tmp_path: Any) -> tuple[SQLiteStorage, ActionLedger, ActionLedge
     store_b.close()
 
 
-def _interfere(
-    store_a: SQLiteStorage, ledger_b: ActionLedger, *, every_time: bool
-) -> None:
+def _interfere(store_a: SQLiteStorage, ledger_b: ActionLedger, *, every_time: bool) -> None:
     """Land an unrelated event after B's fold, so B's next record is stale.
 
     With ``every_time`` the head moves after every fold and the claim can
@@ -97,7 +94,7 @@ def test_fresh_claim_exhausts_retries_when_the_head_keeps_moving(
     store, _ledger_a, ledger_b = two_workers
     _interfere(store, ledger_b, every_time=True)
 
-    with pytest.raises(ConcurrentWriteError, match="lost concurrency race 5 times"):
+    with pytest.raises(ConcurrentWriteError, match=r"is at sequence \d+, caller expected \d+"):
         ledger_b.claim("charge_card", {"amount": 10})
 
     # One interference per fold: five attempts, two folds each.
@@ -135,7 +132,7 @@ def test_compensated_claim_exhausts_retries_when_the_head_keeps_moving(
     ledger_a.compensate(first.key, note="wrong amount")
     _interfere(store, ledger_b, every_time=True)
 
-    with pytest.raises(ConcurrentWriteError, match="lost concurrency race 5 times"):
+    with pytest.raises(ConcurrentWriteError, match=r"is at sequence \d+, caller expected \d+"):
         ledger_b.claim("charge_card", {"amount": 10})
 
     assert len(_interference_events(store)) == 10
@@ -171,7 +168,7 @@ def test_failed_claim_exhausts_retries_when_the_head_keeps_moving(
     ledger_a.fail(first.key, "card declined")
     _interfere(store, ledger_b, every_time=True)
 
-    with pytest.raises(ConcurrentWriteError, match="lost concurrency race 5 times"):
+    with pytest.raises(ConcurrentWriteError, match=r"is at sequence \d+, caller expected \d+"):
         ledger_b.claim("charge_card", {"amount": 10})
 
     assert len(_interference_events(store)) == 10
