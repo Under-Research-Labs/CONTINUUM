@@ -18,8 +18,8 @@ import pytest
 
 from continuum.adapters.verification import (
     SecondModelConfig,
-    _invoke_provider,
     parse_second_model_config,
+    resolve_verifier,
 )
 
 
@@ -152,112 +152,53 @@ def test_a_blank_or_non_string_primary_model_is_refused() -> None:
             parse_second_model_config({"model": "m", "primary_model": bad})
 
 
-# --- _invoke_provider arms (#2223) ------------------------------------------ #
+def test_a_callable_verifier_is_returned_unchanged() -> None:
+    """A callable spec is already a verifier; resolving it is a no-op (#2370)."""
+
+    def _verifier(text: str) -> bool:
+        return text == "ok"
+
+    assert resolve_verifier(_verifier) is _verifier
 
 
-def _fake_post_factory(calls: list, canned: dict):
-    """Stand-in for _http_post_json that records the call and returns canned."""
-
-    def _fake(url: str, payload: dict, *, headers: dict, timeout: float) -> dict:
-        calls.append({"url": url, "payload": payload, "headers": headers, "timeout": timeout})
-        return canned
-
-    return _fake
+def test_a_missing_verifier_resolves_to_no_verifier() -> None:
+    """``None`` means no verification hook, not an error (#2370)."""
+    assert resolve_verifier(None) is None
 
 
-def test_openai_without_an_api_key_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    config = SecondModelConfig(provider="openai", model="gpt-4o-mini")
-    with pytest.raises(RuntimeError, match="missing API key in OPENAI_API_KEY"):
-        _invoke_provider("is this safe?", config)
+def test_a_non_string_or_blank_verifier_is_refused() -> None:
+    """Only a callable or a dotted path can name a verifier (#2370)."""
+    for bad in (42, "", "   "):
+        with pytest.raises(ValueError, match="must be a dotted path or callable"):
+            resolve_verifier(bad)
 
 
-def test_anthropic_without_an_api_key_is_refused(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    config = SecondModelConfig(provider="anthropic", model="claude-haiku-4-5")
-    with pytest.raises(RuntimeError, match="missing API key in ANTHROPIC_API_KEY"):
-        _invoke_provider("is this safe?", config)
+def test_a_colon_path_resolves_the_named_callable() -> None:
+    """The ``pkg.mod:fn`` spelling resolves to the named callable (#2370)."""
+    assert resolve_verifier("continuum.adapters.verification:resolve_verifier") is resolve_verifier
 
 
-def test_openai_success_returns_the_message_content(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    calls: list = []
-    monkeypatch.setattr(
-        "continuum.adapters.verification._http_post_json",
-        _fake_post_factory(calls, {"choices": [{"message": {"content": "verdict: ok"}}]}),
-    )
-    config = SecondModelConfig(provider="openai", model="gpt-4o-mini")
-    assert _invoke_provider("is this safe?", config) == "verdict: ok"
-    assert calls[0]["url"] == "https://api.openai.com/v1/chat/completions"
-    assert calls[0]["headers"] == {"Authorization": "Bearer sk-test"}
-    assert calls[0]["payload"]["messages"] == [{"role": "user", "content": "is this safe?"}]
+def test_a_dotted_path_resolves_the_named_callable() -> None:
+    """The ``pkg.mod.fn`` spelling resolves to the named callable (#2370)."""
+    assert resolve_verifier("continuum.adapters.verification.resolve_verifier") is resolve_verifier
 
 
-def test_anthropic_success_returns_the_first_text_block(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
-    calls: list = []
-    monkeypatch.setattr(
-        "continuum.adapters.verification._http_post_json",
-        _fake_post_factory(calls, {"content": [{"text": "yes, proceed"}]}),
-    )
-    config = SecondModelConfig(provider="anthropic", model="claude-haiku-4-5")
-    assert _invoke_provider("is this safe?", config) == "yes, proceed"
-    assert calls[0]["url"] == "https://api.anthropic.com/v1/messages"
-    assert calls[0]["headers"]["x-api-key"] == "sk-ant-test"
+def test_a_path_with_an_empty_module_or_attribute_is_refused() -> None:
+    """A path missing either half names nothing at all (#2370)."""
+    for bad in (".resolve_verifier", "continuum.adapters.verification."):
+        with pytest.raises(ValueError, match="must be 'pkg.mod:fn' or 'pkg.mod.fn'"):
+            resolve_verifier(bad)
 
 
-def test_http_provider_without_an_endpoint_is_refused() -> None:
-    config = SecondModelConfig(provider="http", model="local-verifier")
-    with pytest.raises(RuntimeError, match="requires an 'endpoint' URL"):
-        _invoke_provider("is this safe?", config)
+def test_an_unresolvable_path_is_refused() -> None:
+    """A missing module or a missing attribute fails closed (#2370)."""
+    with pytest.raises(ValueError, match="cannot resolve verifier"):
+        resolve_verifier("continuum.adapters.no_such_module:fn")
+    with pytest.raises(ValueError, match="cannot resolve verifier"):
+        resolve_verifier("continuum.adapters.verification:no_such_name")
 
 
-def test_http_provider_sends_a_bearer_token_when_configured(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("VERIFIER_KEY", "tok-123")
-    calls: list = []
-    monkeypatch.setattr(
-        "continuum.adapters.verification._http_post_json",
-        _fake_post_factory(calls, {"ok": True}),
-    )
-    config = SecondModelConfig(
-        provider="http",
-        model="local-verifier",
-        endpoint="https://internal.example/v1/verify",
-        api_key_env="VERIFIER_KEY",
-    )
-    assert _invoke_provider("is this safe?", config) == {"ok": True}
-    assert calls[0]["url"] == "https://internal.example/v1/verify"
-    assert calls[0]["headers"] == {"Authorization": "Bearer tok-123"}
-
-
-def test_http_provider_sends_no_auth_header_without_a_token(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("VERIFIER_KEY", raising=False)
-    calls: list = []
-    monkeypatch.setattr(
-        "continuum.adapters.verification._http_post_json",
-        _fake_post_factory(calls, {"ok": True}),
-    )
-    config = SecondModelConfig(
-        provider="http",
-        model="local-verifier",
-        endpoint="https://internal.example/v1/verify",
-        api_key_env="VERIFIER_KEY",
-    )
-    assert _invoke_provider("is this safe?", config) == {"ok": True}
-    assert calls[0]["headers"] == {}
-
-
-def test_an_unknown_provider_is_refused() -> None:
-    config = SecondModelConfig(provider="weird", model="m")
-    with pytest.raises(ValueError, match="unsupported second_model provider: 'weird'"):
-        _invoke_provider("is this safe?", config)
+def test_a_resolved_non_callable_is_refused() -> None:
+    """Resolving to something that cannot be called is not a verifier (#2370)."""
+    with pytest.raises(ValueError, match="is not callable"):
+        resolve_verifier("os:path")
