@@ -1,4 +1,4 @@
-"""Coverage pins for `_run.inner` in tui/app.py (#2329).
+"""Coverage pins for `_run.inner` (#2329) and `_driver` (#2439) in tui/app.py.
 
 `_run` is two lines of glue: it defines `inner`, which builds a `TuiApp`
 and hands it to the real `_driver`, and returns whatever `curses.wrapper`
@@ -15,9 +15,10 @@ from typing import Any
 import pytest
 
 from continuum.cli import ExitCode
+from continuum.events import EventType
 from continuum.models import Run
 from continuum.storage import SQLiteStorage
-from continuum.tui.app import TuiApp, _run
+from continuum.tui.app import TuiApp, _driver, _run
 
 
 class _FakeScreen:
@@ -187,3 +188,164 @@ def test_run_drives_the_real_driver_to_a_clean_quit(tmp_path: Path) -> None:
     # The splash is block-art (or spaced letters on a narrow screen), so
     # the literal word never appears; the tagline is the stable marker.
     assert "durable recovery for long-running agents" in drawn
+
+
+class _DriverScreen(_FakeScreen):
+    """Fake screen with configurable size, timeout recording, and reverse tracking."""
+
+    def __init__(self, keys: list[int], *, size: tuple[int, int] = (24, 80)) -> None:
+        super().__init__(keys)
+        self._size = size
+        self.reversed_lines: list[tuple[int, str]] = []
+        self.timeouts: list[int] = []
+        self.draws = 0
+
+    def timeout(self, ms: int) -> None:
+        self.timeouts.append(ms)
+
+    def erase(self) -> None:
+        super().erase()
+        self.reversed_lines = []
+        self.draws += 1
+
+    def getmaxyx(self) -> tuple[int, int]:
+        return self._size
+
+    def addnstr(self, y: int, x: int, text: str, n: int, attr: int = 0) -> None:
+        super().addnstr(y, x, text, n, attr)
+        if attr & _FakeCurses.A_REVERSE:
+            self.reversed_lines.append((y, text[:n]))
+
+
+class _CursorlessCurses(_FakeCurses):
+    """A terminal whose curses rejects cursor visibility changes."""
+
+    @staticmethod
+    def curs_set(visible: int) -> None:
+        raise _FakeCurses.error("curs_set not supported")
+
+
+def _seed_run_with_events(db_path: Path, count: int = 5) -> SQLiteStorage:
+    """Create a store with one run and `count` events so table tabs scroll."""
+    store = SQLiteStorage(str(db_path))
+    store.create_run(Run(run_id="r1", goal="g"))
+    for i in range(count):
+        store.append_event("r1", EventType.WORK_COMPLETED, {"doc": i})
+    return store
+
+
+def test_driver_scrolls_down_when_cursor_moves_below_viewport(tmp_path: Path) -> None:
+    """Moving the cursor past `scroll + available` advances `app.scroll` (#2439)."""
+    with _seed_run_with_events(tmp_path / "scroll_down.db", count=5) as store:
+        app = TuiApp(store)
+        app.handle_key("enter")
+        app.handle_key("5")  # events table tab: cursor=1, 6 total body lines
+        assert app.cursor == 1
+        assert app.scroll == 0
+
+        # height=5 gives available = max(1, 5 - 3) = 2 visible body rows.
+        screen = _DriverScreen([_FakeCurses.KEY_DOWN, _FakeCurses.KEY_DOWN, ord("q")], size=(5, 80))
+        code = _driver(_FakeCurses(screen), screen, app, 0.0)
+
+    assert code == ExitCode.OK
+    assert screen.timeouts == [-1]
+    assert app.cursor == 3
+    assert app.scroll == 2
+    assert len(screen.reversed_lines) == 1
+    assert screen.reversed_lines[0][0] == 3
+    assert screen.reversed_lines[0][1].startswith("> ")
+
+
+@pytest.mark.parametrize("height", [2, 3])
+def test_driver_clamps_available_rows_on_tiny_terminal(tmp_path: Path, height: int) -> None:
+    """Boundary terminal heights `<= 3` clamp `available` to 1 row (#2439)."""
+    with _seed_run_with_events(tmp_path / "tiny.db", count=4) as store:
+        app = TuiApp(store)
+        app.handle_key("enter")
+        app.handle_key("5")
+        app.cursor = 2
+        app.scroll = 0
+
+        screen = _DriverScreen([ord("q")], size=(height, 80))
+        code = _driver(_FakeCurses(screen), screen, app, 0.0)
+
+    assert code == ExitCode.OK
+    assert app.scroll == 2
+    assert len(screen.reversed_lines) == 1
+    assert screen.reversed_lines[0][1].startswith("> ")
+
+
+def test_driver_scrolls_up_when_cursor_is_above_viewport(tmp_path: Path) -> None:
+    """When `0 <= app.cursor < app.scroll`, `_driver` pulls `app.scroll` up to `cursor` (#2439)."""
+    with _seed_run_with_events(tmp_path / "scroll_up.db", count=5) as store:
+        app = TuiApp(store)
+        app.handle_key("enter")
+        app.handle_key("5")
+        app.cursor = 1
+        app.scroll = 3
+
+        screen = _DriverScreen([ord("q")], size=(5, 80))
+        code = _driver(_FakeCurses(screen), screen, app, 0.0)
+
+    assert code == ExitCode.OK
+    assert app.cursor == 1
+    assert app.scroll == 1
+    assert len(screen.reversed_lines) == 1
+    assert screen.reversed_lines[0][0] == 2
+    assert screen.reversed_lines[0][1].startswith("> ")
+
+
+def test_driver_refreshes_on_timeout_tick_without_handling_a_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `-1` tick from `getch()` calls `app.refresh()` and redraws without `handle_key` (#2439)."""
+    with _seed_run_with_events(tmp_path / "tick.db", count=2) as store:
+        app = TuiApp(store)
+        refreshes = 0
+        handled: list[str] = []
+        orig_refresh = app.refresh
+        orig_handle_key = app.handle_key
+
+        def counted_refresh() -> None:
+            nonlocal refreshes
+            refreshes += 1
+            orig_refresh()
+
+        def counted_handle_key(key: str) -> bool:
+            handled.append(key)
+            return orig_handle_key(key)
+
+        monkeypatch.setattr(app, "refresh", counted_refresh)
+        monkeypatch.setattr(app, "handle_key", counted_handle_key)
+
+        screen = _DriverScreen([-1, -1, ord("q")])
+        code = _driver(_FakeCurses(screen), screen, app, 0.25)
+
+    assert code == ExitCode.OK
+    assert screen.timeouts == [250]
+    assert refreshes == 2
+    assert handled == ["q"]
+    assert screen.draws == 3
+
+
+def test_driver_ignores_unmapped_key_codes_and_tolerates_curs_set_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unmapped key codes (`_key_name -> None`) and `curs_set` failures do not stall (#2439)."""
+    with _seed_run_with_events(tmp_path / "unmapped.db", count=1) as store:
+        app = TuiApp(store)
+        handled: list[str] = []
+        orig_handle_key = app.handle_key
+
+        def recorded_handle_key(key: str) -> bool:
+            handled.append(key)
+            return orig_handle_key(key)
+
+        monkeypatch.setattr(app, "handle_key", recorded_handle_key)
+
+        screen = _DriverScreen([0, 512, -2, ord("q")])
+        code = _driver(_CursorlessCurses(screen), screen, app, 0.0)
+
+    assert code == ExitCode.OK
+    assert handled == ["q"]
+    assert screen.draws == 4
