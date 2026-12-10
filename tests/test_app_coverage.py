@@ -234,12 +234,19 @@ def _seed_run_with_events(db_path: Path, count: int = 5) -> SQLiteStorage:
     return store
 
 
+def _open_events_tab(store: SQLiteStorage) -> TuiApp:
+    """Open the detail view's events table tab for the seeded run."""
+    app = TuiApp(store)
+    app.handle_key("enter")  # landing -> runs
+    app.handle_key("enter")  # runs -> detail
+    app.handle_key("5")  # events table tab: cursor=1
+    return app
+
+
 def test_driver_scrolls_down_when_cursor_moves_below_viewport(tmp_path: Path) -> None:
     """Moving the cursor past `scroll + available` advances `app.scroll` (#2439)."""
     with _seed_run_with_events(tmp_path / "scroll_down.db", count=5) as store:
-        app = TuiApp(store)
-        app.handle_key("enter")
-        app.handle_key("5")  # events table tab: cursor=1, 6 total body lines
+        app = _open_events_tab(store)
         assert app.cursor == 1
         assert app.scroll == 0
 
@@ -260,9 +267,7 @@ def test_driver_scrolls_down_when_cursor_moves_below_viewport(tmp_path: Path) ->
 def test_driver_clamps_available_rows_on_tiny_terminal(tmp_path: Path, height: int) -> None:
     """Boundary terminal heights `<= 3` clamp `available` to 1 row (#2439)."""
     with _seed_run_with_events(tmp_path / "tiny.db", count=4) as store:
-        app = TuiApp(store)
-        app.handle_key("enter")
-        app.handle_key("5")
+        app = _open_events_tab(store)
         app.cursor = 2
         app.scroll = 0
 
@@ -278,9 +283,7 @@ def test_driver_clamps_available_rows_on_tiny_terminal(tmp_path: Path, height: i
 def test_driver_scrolls_up_when_cursor_is_above_viewport(tmp_path: Path) -> None:
     """When `0 <= app.cursor < app.scroll`, `_driver` pulls `app.scroll` up to `cursor` (#2439)."""
     with _seed_run_with_events(tmp_path / "scroll_up.db", count=5) as store:
-        app = TuiApp(store)
-        app.handle_key("enter")
-        app.handle_key("5")
+        app = _open_events_tab(store)
         app.cursor = 1
         app.scroll = 3
 
