@@ -70,8 +70,7 @@ class _FakeCurses:
         self.screen = screen if screen is not None else _FakeScreen([])
         self.wrapped: list[Any] = []
 
-    @staticmethod
-    def curs_set(visible: int) -> None:
+    def curs_set(self, visible: int) -> None:
         return None
 
     def wrapper(self, func: Any) -> int:
