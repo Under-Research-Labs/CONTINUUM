@@ -191,37 +191,55 @@ def test_run_drives_the_real_driver_to_a_clean_quit(tmp_path: Path) -> None:
 
 
 class _DriverScreen(_FakeScreen):
-    """Fake screen with configurable size, timeout recording, and reverse tracking."""
+    """Fake screen modeling bounds, row overwrites, timeouts, and refresh calls."""
 
     def __init__(self, keys: list[int], *, size: tuple[int, int] = (24, 80)) -> None:
         super().__init__(keys)
         self._size = size
-        self.reversed_lines: list[tuple[int, str]] = []
+        self.rows: dict[int, tuple[str, int]] = {}
         self.timeouts: list[int] = []
         self.draws = 0
+        self.refreshes = 0
 
     def timeout(self, ms: int) -> None:
         self.timeouts.append(ms)
 
     def erase(self) -> None:
         super().erase()
-        self.reversed_lines = []
+        self.rows = {}
         self.draws += 1
 
     def getmaxyx(self) -> tuple[int, int]:
         return self._size
 
     def addnstr(self, y: int, x: int, text: str, n: int, attr: int = 0) -> None:
-        super().addnstr(y, x, text, n, attr)
-        if attr & _FakeCurses.A_REVERSE:
-            self.reversed_lines.append((y, text[:n]))
+        height, width = self._size
+        if not (0 <= y < height and 0 <= x < width):
+            raise _FakeCurses.error("addnstr out of bounds")
+        clipped = text[: min(n, max(0, width - x - 1))]
+        super().addnstr(y, x, clipped, len(clipped), attr)
+        self.rows[y] = (clipped, attr)
+
+    def refresh(self) -> None:
+        self.refreshes += 1
+
+    def visible_reversed_lines(self) -> list[tuple[int, str]]:
+        return [
+            (y, text)
+            for y, (text, attr) in sorted(self.rows.items())
+            if attr & _FakeCurses.A_REVERSE
+        ]
 
 
 class _CursorlessCurses(_FakeCurses):
     """A terminal whose curses rejects cursor visibility changes."""
 
-    @staticmethod
-    def curs_set(visible: int) -> None:
+    def __init__(self, screen: _FakeScreen | None = None) -> None:
+        super().__init__(screen)
+        self.curs_set_calls: list[int] = []
+
+    def curs_set(self, visible: int) -> None:
+        self.curs_set_calls.append(visible)
         raise _FakeCurses.error("curs_set not supported")
 
 
@@ -251,21 +269,25 @@ def test_driver_scrolls_down_when_cursor_moves_below_viewport(tmp_path: Path) ->
         assert app.scroll == 0
 
         # height=5 gives available = max(1, 5 - 3) = 2 visible body rows.
-        screen = _DriverScreen([_FakeCurses.KEY_DOWN, _FakeCurses.KEY_DOWN, ord("q")], size=(5, 80))
+        screen = _DriverScreen(
+            [_FakeCurses.KEY_DOWN, _FakeCurses.KEY_DOWN, ord("q")],
+            size=(5, 80),
+        )
         code = _driver(_FakeCurses(screen), screen, app, 0.0)
 
     assert code == ExitCode.OK
     assert screen.timeouts == [-1]
     assert app.cursor == 3
     assert app.scroll == 2
-    assert len(screen.reversed_lines) == 1
-    assert screen.reversed_lines[0][0] == 3
-    assert screen.reversed_lines[0][1].startswith("> ")
+    reversed_lines = screen.visible_reversed_lines()
+    assert len(reversed_lines) == 1
+    assert reversed_lines[0][0] == 3
+    assert reversed_lines[0][1].startswith("> ")
 
 
-@pytest.mark.parametrize("height", [2, 3])
+@pytest.mark.parametrize("height", [2, 3, 4])
 def test_driver_clamps_available_rows_on_tiny_terminal(tmp_path: Path, height: int) -> None:
-    """Boundary terminal heights `<= 3` clamp `available` to 1 row (#2439)."""
+    """Boundary terminal heights `<= 4` clamp `available` to 1 row (#2439)."""
     with _seed_run_with_events(tmp_path / "tiny.db", count=4) as store:
         app = _open_events_tab(store)
         app.cursor = 2
@@ -276,8 +298,14 @@ def test_driver_clamps_available_rows_on_tiny_terminal(tmp_path: Path, height: i
 
     assert code == ExitCode.OK
     assert app.scroll == 2
-    assert len(screen.reversed_lines) == 1
-    assert screen.reversed_lines[0][1].startswith("> ")
+    reversed_lines = screen.visible_reversed_lines()
+    if height == 4:
+        assert len(reversed_lines) == 1
+        assert reversed_lines[0][0] == 2
+        assert reversed_lines[0][1].startswith("> ")
+    else:
+        # height=2 clips y=2 out of bounds; height=3 overwrites y=2 with the footer.
+        assert reversed_lines == []
 
 
 def test_driver_scrolls_up_when_cursor_is_above_viewport(tmp_path: Path) -> None:
@@ -293,9 +321,10 @@ def test_driver_scrolls_up_when_cursor_is_above_viewport(tmp_path: Path) -> None
     assert code == ExitCode.OK
     assert app.cursor == 1
     assert app.scroll == 1
-    assert len(screen.reversed_lines) == 1
-    assert screen.reversed_lines[0][0] == 2
-    assert screen.reversed_lines[0][1].startswith("> ")
+    reversed_lines = screen.visible_reversed_lines()
+    assert len(reversed_lines) == 1
+    assert reversed_lines[0][0] == 2
+    assert reversed_lines[0][1].startswith("> ")
 
 
 def test_driver_refreshes_on_timeout_tick_without_handling_a_key(
@@ -329,6 +358,7 @@ def test_driver_refreshes_on_timeout_tick_without_handling_a_key(
     assert refreshes == 2
     assert handled == ["q"]
     assert screen.draws == 3
+    assert screen.refreshes == 3
 
 
 def test_driver_ignores_unmapped_key_codes_and_tolerates_curs_set_error(
@@ -347,8 +377,11 @@ def test_driver_ignores_unmapped_key_codes_and_tolerates_curs_set_error(
         monkeypatch.setattr(app, "handle_key", recorded_handle_key)
 
         screen = _DriverScreen([0, 512, -2, ord("q")])
-        code = _driver(_CursorlessCurses(screen), screen, app, 0.0)
+        curses = _CursorlessCurses(screen)
+        code = _driver(curses, screen, app, 0.0)
 
     assert code == ExitCode.OK
+    assert curses.curs_set_calls == [0]
     assert handled == ["q"]
     assert screen.draws == 4
+    assert screen.refreshes == 4
