@@ -9,6 +9,8 @@ and the real driver for the end-to-end success path.
 
 from __future__ import annotations
 
+import io
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +19,7 @@ import pytest
 from continuum.cli import ExitCode
 from continuum.models import Run
 from continuum.storage import SQLiteStorage
-from continuum.tui.app import TuiApp, _run
+from continuum.tui.app import TuiApp, _run, run_tui
 
 
 class _FakeScreen:
@@ -187,3 +189,33 @@ def test_run_drives_the_real_driver_to_a_clean_quit(tmp_path: Path) -> None:
     # The splash is block-art (or spaced letters on a narrow screen), so
     # the literal word never appears; the tagline is the stable marker.
     assert "durable recovery for long-running agents" in drawn
+
+
+def test_run_tui_success_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`run_tui` delegates to `_run` when curses is available and stdout is a TTY (#2437)."""
+    calls = _record_driver(monkeypatch)
+    fake_curses = _FakeCurses()
+    monkeypatch.setitem(sys.modules, "curses", fake_curses)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+
+    code = run_tui(None, refresh_seconds=0.5, database_error="db warn")
+
+    assert code == ExitCode.OK
+    assert len(calls) == 1
+    assert calls[0][0] is fake_curses
+    assert calls[0][2].database_error == "db warn"
+    assert calls[0][3] == 0.5
+
+
+def test_run_tui_curses_error_returns_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`run_tui` catches `curses.error` and prints a helpful message (#2437)."""
+    monkeypatch.setitem(sys.modules, "curses", _ExplodingCurses())
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    err = io.StringIO()
+
+    code = run_tui(None, refresh_seconds=0.0, err=err)
+
+    assert code == ExitCode.ERROR
+    output = err.getvalue()
+    assert "error: this terminal cannot run the tui: terminal too small" in output
+    assert "use `continuum dashboard` for the browser dashboard" in output
