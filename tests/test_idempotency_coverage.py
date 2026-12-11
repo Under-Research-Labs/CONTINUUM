@@ -72,26 +72,23 @@ def test_empty_anchored_leaves_returns_none(
         _replay=lambda: {
             "1": {
                 "action_type": "sync_record",
-                "arguments": {"record_id": "INV-9"},
+                "arguments": {"record_id": "INV-9", "request_id": "REQ-2"},
                 "status": ActionStatus.COMPLETED,
             }
         },
     )
-    calls = 0
 
-    def fake_leaf_tokens(_tokens: object) -> frozenset[str]:
-        nonlocal calls
-        calls += 1
-        if calls < 4:
-            return frozenset({"INV-9"})
-        return frozenset()
+    def fake_leaf_tokens(tokens: object) -> frozenset[str]:
+        if isinstance(tokens, dict) and tokens.get("request_id") == "REQ-2":
+            return frozenset()
+        return frozenset({"INV-9"})
 
     monkeypatch.setattr(idemp_mod, "leaf_tokens", fake_leaf_tokens)
 
     result = _resolve_via_ledger(
         "sync_record",
-        {"record_id": "INV-9"},
-        volatile=(),
+        {"record_id": "INV-9", "request_id": "REQ-1"},
+        volatile=("request_id",),
         ledger=ledger,
     )
     assert result is None
@@ -105,7 +102,6 @@ def test_empty_canonical_tokens_returns_none(
         "_canonical_leaf_tokens",
         lambda _leaves: frozenset(),
     )
-
     ledger = {
         "1": {
             "action_type": "archive_file",
