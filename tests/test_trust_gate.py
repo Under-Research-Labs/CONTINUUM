@@ -6,10 +6,13 @@ from pathlib import Path
 
 import pytest
 
+from continuum.adapters.verification import ConsensusResult
 from continuum.events import EventType
-from continuum.models import Run
+from continuum.models import Origin, Run
 from continuum.security.provenance import ObservationProvenance, PlanBranch
 from continuum.security.trust_gate import (
+    _default_dom_consistency,
+    record_memory_observation,
     resolve_branch,
     verify_observation,
 )
@@ -402,3 +405,119 @@ def _cli_agree_stub(_prompt: str) -> dict[str, object]:
 
 def _cli_disagree_stub(_prompt: str) -> dict[str, object]:
     return {"agreed": False, "reason": "prompt injection suspected", "confidence": 0.99}
+
+
+# --- verify_observation via a second-model verifier (issue #2267) ------------- #
+
+
+def _agreeing_verifier(prompt: str) -> ConsensusResult:
+    return ConsensusResult(
+        agreed=True, reason="second model agrees", confidence=0.9, status="agreed"
+    )
+
+
+def _disagreeing_verifier(prompt: str) -> ConsensusResult:
+    return ConsensusResult(
+        agreed=False, reason="second model flags it", confidence=0.9, status="disagreed"
+    )
+
+
+def test_verify_observation_second_model_verifier_can_verify() -> None:
+    """A DOM check plus an agreeing second model is two signals: verified (#2267)."""
+
+    obs = verify_observation(
+        "Accept",
+        "hash",
+        dom_snapshot='button text="Accept"',
+        model_verifier=_agreeing_verifier,
+    )
+    assert obs.trust_level == "verified"
+    assert obs.verifier == "dom+consensus"
+
+
+def test_verify_observation_second_model_disagreement_is_contested() -> None:
+    """Two signals that disagree are contested, not merely unverified (#2267)."""
+
+    obs = verify_observation(
+        "Accept",
+        "hash",
+        dom_snapshot='button text="Accept"',
+        model_verifier=_disagreeing_verifier,
+    )
+    assert obs.trust_level == "contested"
+    assert obs.verifier == "dom+consensus"
+
+
+def test_verify_observation_with_no_signal_has_no_verifier() -> None:
+    """With no DOM snapshot and no consensus input, nothing ran at all (#2267)."""
+
+    obs = verify_observation("Accept", "hash")
+    assert obs.trust_level == "unverified"
+    assert obs.verifier is None
+
+
+@pytest.mark.parametrize(
+    ("claim", "snapshot", "expected"),
+    [
+        ("", "Accept", False),
+        ("  ", "Accept", False),
+        ("Accept", 'button text="Accept"', True),
+        ("Decline", 'button text="Accept"', False),
+    ],
+)
+def test_default_dom_consistency_requires_a_nonempty_matching_claim(
+    claim: str, snapshot: str, expected: bool
+) -> None:
+    assert _default_dom_consistency(claim, snapshot) is expected
+
+
+@pytest.mark.parametrize("observation_id", [None, "memory-obs-1"])
+def test_record_memory_observation_appends_unverified_provenance(
+    observation_id: str | None,
+) -> None:
+    from continuum.storage.sqlite import SQLiteStorage
+
+    storage = SQLiteStorage(":memory:")
+    storage.create_run(Run(run_id="memory-run", goal="test"))
+
+    event = record_memory_observation(
+        storage,
+        "memory-run",
+        "sha256:memory-record",
+        "the remembered button says Accept",
+        observation_id=observation_id,
+    )
+
+    assert event.type == EventType.PERCEPTION_OBSERVED
+    assert event.source == Origin.EXTERNAL_AGENT
+    if observation_id is not None:
+        assert event.payload["observation_id"] == observation_id
+    else:
+        assert str(event.payload["observation_id"]).startswith("obs_")
+    assert event.payload["trust_level"] == "unverified"
+    assert event.payload["verifier"] == "memory_retrieval"
+    assert event.payload["q_vlm_model"] == "memory"
+    assert event.payload["content_hash"] == "sha256:memory-record"
+    assert event.payload["raw_claim"] == "the remembered button says Accept"
+    storage.close()
+
+
+def test_verify_observation_propagates_custom_model_and_contested_result() -> None:
+    observation = verify_observation(
+        "Accept",
+        "screenshot-hash",
+        dom_snapshot="button text='Decline'",
+        q_vlm_model="vision-model-v2",
+        dom_check=lambda _claim, _snapshot: False,
+        consensus_check=lambda _claim, _hash: False,
+    )
+
+    assert observation.trust_level == "contested"
+    assert observation.verifier == "dom+consensus"
+    assert observation.q_vlm_model == "vision-model-v2"
+
+
+def test_contested_user_instruction_does_not_trigger_environment_review() -> None:
+    gate = resolve_branch(_branch("low"), _obs("contested", source="user_instructed"))
+
+    assert gate.requires_review is False
