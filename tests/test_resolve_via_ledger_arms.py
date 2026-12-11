@@ -1,98 +1,96 @@
 from __future__ import annotations
 
-import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from continuum.actions import idempotency as idemp_mod
-from continuum.actions.idempotency import _resolve_via_ledger
-from continuum.models import ActionStatus
-from continuum.security.hashing import stable_hash
-
-
-def test_action_status_import_error_returns_none(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(idemp_mod, "ActionStatus", None, raising=False)
-
-    broken_models = ModuleType("continuum.models")
-    monkeypatch.setitem(sys.modules, "continuum.models", broken_models)
-
-    ledger = {
-        "1": {
-            "action_type": "send_email",
-            "arguments": {"invoice_id": "INV-101"},
-            "status": "completed",
-        }
-    }
-    result = _resolve_via_ledger(
-        "send_email",
-        {"invoice_id": "INV-101"},
-        volatile=(),
-        ledger=ledger,
-    )
-    assert result is None
+from continuum.actions.idempotency import ActionStatus, _resolve_via_ledger, stable_hash
 
 
 def test_empty_anchored_leaves_returns_none(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    incoming_args = {"record_id": "INV-9", "request_id": "REQ-1"}
+    stored_args = {"record_id": "INV-9", "request_id": "REQ-2"}
+
+    def fake_leaf_tokens(tokens: object) -> frozenset[str]:
+        if isinstance(tokens, dict):
+            if set(tokens.keys()) == {"run_id"}:
+                return frozenset({"RUN-500"})
+            if tokens.get("request_id") == "REQ-2":
+                return frozenset()
+            return frozenset({"INV-9"})
+        if tokens == "RUN-500":
+            return frozenset({"RUN-500"})
+        return frozenset({"INV-9"})
+
+    monkeypatch.setattr(idemp_mod, "leaf_tokens", fake_leaf_tokens)
+
     ledger = SimpleNamespace(
         run_id="RUN-500",
         _replay=lambda: {
-            "1": {
+            "entry-1": {
                 "action_type": "sync_record",
-                "arguments": {"record_id": "INV-9"},
+                "arguments": stored_args,
                 "status": ActionStatus.COMPLETED,
             }
         },
     )
-    calls = 0
-
-    def fake_leaf_tokens(tokens: object) -> frozenset[str]:
-    # Let run-id plumbing tokens stay distinct while keeping incoming tokens
-    # present until the final anchored-leaves extraction step.
-    if isinstance(tokens, dict):
-        if "run_id" in tokens and set(tokens.keys()) == {"run_id"}:
-            return frozenset({"RUN-500"})
-        if tokens.get("request_id") == "REQ-2":
-            return frozenset()
-        return frozenset({"INV-9"})
-    if tokens == "RUN-500":
-        return frozenset({"RUN-500"})
-    return frozenset({"INV-9"})
-
-    monkeypatch.setattr(idemp_mod, "leaf_tokens", fake_leaf_tokens)
 
     result = _resolve_via_ledger(
         "sync_record",
-        {"record_id": "INV-9"},
+        incoming_args,
+        volatile=("request_id",),
+        ledger=ledger,
+    )
+    assert result is None
+
+
+def test_multiple_completed_entries_returns_none() -> None:
+    args: dict[str, Any] = {"invoice_id": "INV-202"}
+    match_key = stable_hash({"type": "send_email", "tokens": ["INV-202"]})
+    ledger = {
+        match_key: [
+            {
+                "action_type": "send_email",
+                "arguments": args,
+                "status": ActionStatus.COMPLETED,
+            },
+            {
+                "action_type": "send_email",
+                "arguments": args,
+                "status": ActionStatus.COMPLETED,
+            },
+        ]
+    }
+
+    result = _resolve_via_ledger(
+        "send_email",
+        args,
         volatile=(),
         ledger=ledger,
     )
     assert result is None
 
 
-def test_empty_canonical_tokens_returns_none(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        idemp_mod,
-        "_canonical_leaf_tokens",
-        lambda _leaves: frozenset(),
-    )
-
+def test_non_completed_only_entries_hits_backstop_and_returns_none() -> None:
+    args: dict[str, Any] = {"invoice_id": "INV-203"}
+    match_key = stable_hash({"type": "send_email", "tokens": ["INV-203"]})
     ledger = {
-        "1": {
-            "action_type": "archive_file",
-            "arguments": {"file_code": "FILE-88"},
-            "status": ActionStatus.COMPLETED,
-        }
+        match_key: [
+            {
+                "action_type": "send_email",
+                "arguments": args,
+                "status": ActionStatus.PENDING,
+            }
+        ]
     }
+
     result = _resolve_via_ledger(
-        "archive_file",
-        {"file_code": "FILE-88"},
+        "send_email",
+        args,
         volatile=(),
         ledger=ledger,
     )
@@ -100,16 +98,21 @@ def test_empty_canonical_tokens_returns_none(
 
 
 def test_resolve_via_ledger_returns_expected_hash_on_match() -> None:
+    args: dict[str, Any] = {"file_code": "FILE-88"}
+    match_key = stable_hash({"type": "archive_file", "tokens": ["FILE-88"]})
     ledger = {
-        "1": {
-            "action_type": "archive_file",
-            "arguments": {"file_code": "FILE-88"},
-            "status": ActionStatus.COMPLETED,
-        }
+        match_key: [
+            {
+                "action_type": "archive_file",
+                "arguments": args,
+                "status": ActionStatus.COMPLETED,
+            }
+        ]
     }
+
     result = _resolve_via_ledger(
         "archive_file",
-        {"file_code": "FILE-88"},
+        args,
         volatile=(),
         ledger=ledger,
     )
