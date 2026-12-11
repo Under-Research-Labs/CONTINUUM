@@ -50,14 +50,18 @@ def test_empty_anchored_leaves_returns_none(
     )
     calls = 0
 
-    def fake_leaf_tokens(_tokens: object) -> frozenset[str]:
-        nonlocal calls
-        calls += 1
-        # Keep incoming and candidate tokens populated until the final
-        # anchored-leaves extraction step returns an empty set.
-        if calls < 4:
-            return frozenset({"INV-9"})
-        return frozenset()
+    def fake_leaf_tokens(tokens: object) -> frozenset[str]:
+    # Let run-id plumbing tokens stay distinct while keeping incoming tokens
+    # present until the final anchored-leaves extraction step.
+    if isinstance(tokens, dict):
+        if "run_id" in tokens and set(tokens.keys()) == {"run_id"}:
+            return frozenset({"RUN-500"})
+        if tokens.get("request_id") == "REQ-2":
+            return frozenset()
+        return frozenset({"INV-9"})
+    if tokens == "RUN-500":
+        return frozenset({"RUN-500"})
+    return frozenset({"INV-9"})
 
     monkeypatch.setattr(idemp_mod, "leaf_tokens", fake_leaf_tokens)
 
