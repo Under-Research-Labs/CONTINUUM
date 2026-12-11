@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -14,6 +15,9 @@ def test_action_status_import_error_returns_none(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(idemp_mod, "ActionStatus", None, raising=False)
+
+    broken_models = ModuleType("continuum.models")
+    monkeypatch.setitem(sys.modules, "continuum.models", broken_models)
 
     ledger = {
         "1": {
@@ -49,7 +53,9 @@ def test_empty_anchored_leaves_returns_none(
     def fake_leaf_tokens(_tokens: object) -> frozenset[str]:
         nonlocal calls
         calls += 1
-        if calls < 3:
+        # Keep incoming and candidate tokens populated until the final
+        # anchored-leaves extraction step returns an empty set.
+        if calls < 4:
             return frozenset({"INV-9"})
         return frozenset()
 
@@ -103,6 +109,4 @@ def test_resolve_via_ledger_returns_expected_hash_on_match() -> None:
         volatile=(),
         ledger=ledger,
     )
-    assert result == stable_hash(
-        {"type": "archive_file", "tokens": ["FILE-88"]}
-    )
+    assert result == stable_hash({"type": "archive_file", "tokens": ["FILE-88"]})
