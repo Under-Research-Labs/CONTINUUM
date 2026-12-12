@@ -182,6 +182,27 @@ def test_file_backend_continues_an_unambiguous_legacy_file(tmp_path: Path) -> No
     assert reopened.verify("sales_2024") == (True, 1)
 
 
+def test_reused_legacy_filename_keeps_the_new_owners_history(tmp_path: Path) -> None:
+    legacy = tmp_path / "ledger-sales_2024.jsonl"
+    original = RecoveryLedger(MemoryLedgerBackend())
+    original.record_attempt("sales:2024")
+    legacy.write_text(
+        json.dumps(original.entries("sales:2024")[0].to_record()) + "\n", encoding="utf-8"
+    )
+    retained = RecoveryLedger(FileLedgerBackend(str(tmp_path)))
+    assert retained.attempts("sales:2024") == 1
+
+    legacy.rename(tmp_path / "archived.jsonl")
+    fresh = RecoveryLedger(FileLedgerBackend(str(tmp_path)))
+    assert fresh.record_attempt("sales_2024", max_attempts=1) == 1
+    assert retained.record_attempt("sales_2024") == 2
+
+    reopened = RecoveryLedger(FileLedgerBackend(str(tmp_path)))
+    assert reopened.attempts("sales_2024") == 2
+    assert reopened.requires_human("sales_2024")
+    assert reopened.verify("sales_2024") == (True, 3)
+
+
 def test_new_run_during_legacy_compaction_keeps_its_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

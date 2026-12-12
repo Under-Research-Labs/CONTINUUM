@@ -401,7 +401,6 @@ class FileLedgerBackend(LedgerBackend):
 
     def __init__(self, directory: str) -> None:
         self._directory = directory
-        self._legacy_owners: dict[str, str] = {}
 
     def _path(self, run_id: str) -> str:
         # A distinct prefix keeps the digest out of the caller's ID namespace.
@@ -411,9 +410,9 @@ class FileLedgerBackend(LedgerBackend):
 
         safe = _sanitize_run_id(run_id)
         legacy = os.path.join(self._directory, f"ledger-{safe}.jsonl")
-        # A sanitized name alone cannot identify the owner. Check once per
-        # backend, before appending to or compacting an existing file.
-        if legacy not in self._legacy_owners and os.path.exists(legacy):
+        # An archived ledger's filename can be reused by a different run
+        # while this backend is still alive. Check the current file.
+        if os.path.exists(legacy):
             with open(legacy, encoding="utf-8") as handle:
                 owners = {json.loads(line)["run_id"] for line in handle if line.strip()}
             if len(owners) > 1:
@@ -422,9 +421,7 @@ class FileLedgerBackend(LedgerBackend):
                 # Compaction can temporarily truncate another run's file.
                 # Never claim an existing path without proof of ownership.
                 return dedicated
-            self._legacy_owners[legacy] = owners.pop()
-        if legacy in self._legacy_owners:
-            return legacy if self._legacy_owners[legacy] == run_id else dedicated
+            return legacy if run_id in owners else dedicated
 
         # Only one spelling may claim a new readable file, including on
         # case-insensitive filesystems and when two runs start concurrently.
