@@ -6,7 +6,13 @@ from continuum.checkpoint import CheckpointManager
 from continuum.checkpoint.policy import CheckpointTrigger
 from continuum.events import EventType
 from continuum.models import RecoveryContract, RecoverySafety, Run
-from continuum.recovery import MemoryLedgerBackend, RecoveryLedger, cleanup_ephemeral_artifacts
+from continuum.recovery import (
+    MemoryLedgerBackend,
+    RecoveryLedger,
+    cleanup_ephemeral_artifacts,
+    seal_contract,
+    verify_contract,
+)
 from continuum.replayguard import protected_call
 from continuum.storage import SQLiteStorage
 
@@ -115,7 +121,8 @@ def test_cleanup_skips_contractless_attempt_and_keeps_referenced_manual_checkpoi
         recovery_status=RecoverySafety.REQUIRES_REPAIR,
         reason="referenced",
     )
-    ledger.append_decision("run_1", contract)
+    decision = ledger.append_decision("run_1", seal_contract(contract))
+    assert decision.contract is not None and verify_contract(decision.contract)
 
     deleted = cleanup_ephemeral_artifacts(storage, ledger, "run_1", keep_anchors=False)
 
