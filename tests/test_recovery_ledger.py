@@ -20,6 +20,7 @@ from continuum.recovery import (
     RecoveryLedger,
     RecoveryLedgerEntry,
 )
+from continuum.security.hashing import stable_hash
 
 
 def _contract(
@@ -314,28 +315,32 @@ def test_dedicated_file_stays_authoritative_when_legacy_name_frees_up(tmp_path: 
     assert reopened.attempts("sales_2024") == 2
 
 
-def test_load_rejects_a_foreign_entry_in_a_dedicated_file(tmp_path: Path) -> None:
+def test_load_rejects_a_cross_id_read_from_a_shared_dedicated_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A run ID mismatch must be loud instead of served as another run's history.
 
-    The dedicated file is keyed by run ID, but a stale writer or a manual copy
-    can still put a different run's record in it; the read-side check is the
-    last line of defence.
+    The dedicated file is named by a digest of the run ID, so two IDs only share
+    one on a collision. Pin the digest for this pair to force that resolution,
+    save through one ID, then read through the other: without the read-side
+    check the second ID would silently receive the first run's history.
     """
-    legacy = tmp_path / "ledger-sales_2024.jsonl"
-    original = RecoveryLedger(MemoryLedgerBackend())
-    original.record_attempt("sales:2024")
-    foreign = original.entries("sales:2024")[0]
-    legacy.write_text(json.dumps(foreign.to_record()) + "\n", encoding="utf-8")
 
+    def collide(value: object) -> str:
+        if isinstance(value, str) and value in {"sales:2024", "sales_2024"}:
+            return "shared-digest"
+        return stable_hash(value)
+
+    monkeypatch.setattr("continuum.recovery.ledger.stable_hash", collide)
     backend = FileLedgerBackend(str(tmp_path))
-    RecoveryLedger(backend).record_attempt("sales_2024")
-    dedicated = Path(backend._path("sales_2024"))
-    assert dedicated.name.startswith("ledger2-")
-    with dedicated.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(foreign.to_record()) + "\n")
+    RecoveryLedger(backend).record_attempt("sales:2024")
+
+    dedicated = Path(backend._path("sales:2024"))
+    assert dedicated.name == "ledger2-shared-digest.jsonl"
+    assert backend._path("sales_2024") == str(dedicated)
 
     with pytest.raises(LedgerError, match="different run ID"):
-        backend.load("sales_2024")
+        RecoveryLedger(backend).entries("sales_2024")
 
 
 def test_file_backend_leaves_a_mixed_legacy_file_untouched(tmp_path: Path) -> None:
