@@ -25,6 +25,11 @@ Welcome. This guide gets you from clone to green tests without re-deriving conte
 ## Running checks
 
 Install once with `uv sync --extra dev` (or `pip install -e ".[dev]"`).
+For CI-equivalent coverage also install the `otel` extra
+(`uv sync --extra dev --extra otel` or `pip install -e ".[dev,otel]"`):
+CI installs `[dev,otel]`, and a dev-only install has no
+`opentelemetry-sdk`, so `tests/test_otel_span_processor.py` skips
+wholesale via `pytest.importorskip`.
 
 - Recommended: install the [pre-commit hooks](../CONTRIBUTING.md#pre-commit-hooks-optional-but-recommended) before committing.
 - Run all tests: `uv run pytest` or `pytest -q`. Expect `~4,100 passed, ~0 skipped`
@@ -36,7 +41,9 @@ Install once with `uv sync --extra dev` (or `pip install -e ".[dev]"`).
   `-n auto` spreads tests over one worker per CPU core, so output order varies
   between runs and the summary is grouped by worker. Rerun a parallel-only
   failure serially (single test or file) before debugging it. A serial full
-  run takes roughly 9 minutes on an M-series Mac.
+  run takes roughly 9 minutes on an M-series Mac. This run is CI-equivalent
+  only with the `otel` extra installed (above); a dev-only install skips
+  the OTel span-processor tests that CI runs.
 - Run a single area: `uv run pytest tests/test_checkpoint_phase4.py -v`
 - Fast loop (skip slow integration tests): `uv run pytest -m "not slow"` or `pytest -q -m "not slow"`
 - Full suite serially (the local default, slow tests included): `uv run pytest` or `pytest -q`.
