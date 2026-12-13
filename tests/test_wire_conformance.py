@@ -121,8 +121,8 @@ def test_sidecar_binds_valid_port_on_high_xdist_worker(
     http.start_background()
     try:
         assert 1 <= http.port <= 65535
-        with urllib.request.urlopen(f"http://127.0.0.1:{http.port}/healthz", timeout=5) as resp:
-            assert resp.status == 200
+        status, _body, _headers = _http_call(f"http://127.0.0.1:{http.port}/healthz")
+        assert status == 200
     finally:
         http.shutdown()
 
