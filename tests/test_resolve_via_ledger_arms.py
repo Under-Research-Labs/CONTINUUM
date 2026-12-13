@@ -12,8 +12,8 @@ from continuum.actions.idempotency import ActionStatus, _resolve_via_ledger, sta
 def test_empty_anchored_leaves_returns_none(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    incoming_args = {"record_id": "INV-9", "request_id": "REQ-1"}
-    stored_args = {"record_id": "INV-9", "request_id": "REQ-2"}
+    incoming_args: dict[str, Any] = {"record_id": "INV-9", "request_id": "REQ-1"}
+    stored_args: dict[str, Any] = {"record_id": "INV-9", "request_id": "REQ-2"}
 
     def fake_leaf_tokens(tokens: object) -> frozenset[str]:
         if isinstance(tokens, dict):
