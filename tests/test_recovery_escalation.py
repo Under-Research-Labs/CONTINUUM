@@ -1,4 +1,4 @@
-"""Escalation policy diagnostics must identify the file even for relative paths."""
+"""Diagnostics for missing, invalid and unreadable escalation policies."""
 
 from pathlib import Path
 
@@ -37,6 +37,15 @@ def test_invalid_policy_names_the_resolved_file_and_reason(
 
     assert str(path.resolve()) in str(error.value)
     assert reason in str(error.value)
+
+
+def test_invalid_utf8_raises_a_decode_error_before_json_parsing(tmp_path: Path) -> None:
+    path = tmp_path / "escalation.json"
+    path.write_bytes(b'{"risk_weights": {"\xff": 0.5}}')
+
+    # The loader currently lets decoding errors escape without the policy path.
+    with pytest.raises(UnicodeDecodeError):
+        load_escalation_policy(path)
 
 
 def test_missing_policy_uses_defaults_without_creating_a_file(tmp_path: Path) -> None:
