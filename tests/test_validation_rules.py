@@ -736,6 +736,7 @@ def test_conformance_states_include_an_empty_run_and_a_mix_of_approvals() -> Non
 
     assert empty.run_id == "conformance_empty"
     assert empty.decisions == []
+    assert empty.findings == []
     assert empty.plan == []
     assert empty.approvals == []
 
