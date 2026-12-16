@@ -1,5 +1,9 @@
 """Compaction can reuse a version that already covers the event log."""
 
+from pathlib import Path
+
+import pytest
+
 from continuum.checkpoint import CheckpointManager
 from continuum.checkpoint.policy import CheckpointTrigger
 from continuum.models import Run
@@ -7,7 +11,11 @@ from continuum.storage import SQLiteStorage
 from continuum.storage.compaction import resolve_compaction_bound
 
 
-def test_compaction_reuses_the_head_without_moving_the_recovery_anchor() -> None:
+def test_compaction_reuses_the_head_without_moving_the_recovery_anchor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Checkpoints write .continuum/resume.json even with in-memory storage.
+    monkeypatch.chdir(tmp_path)
     run_id = "compact"
     with SQLiteStorage(":memory:") as storage:
         storage.create_run_started(Run(run_id=run_id, goal="preserve the recovery point"))
