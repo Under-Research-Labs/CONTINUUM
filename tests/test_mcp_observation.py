@@ -494,6 +494,8 @@ def test_failed_atomic_replace_leaves_previous_file_and_no_temp_debris(
     db = tmp_path / "continuum.db"
     record_observed_client(str(db), "claude-code")
     path = observation_path(str(db))
+    prior_bytes = path.read_text(encoding="utf-8")
+    prior_clients = read_observed_clients(str(db))
 
     def fail_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
         raise OSError("simulated replace failure")
@@ -502,7 +504,8 @@ def test_failed_atomic_replace_leaves_previous_file_and_no_temp_debris(
 
     record_observed_client(str(db), "cursor")  # best effort: must not raise
 
-    assert list(read_observed_clients(str(db))) == ["claude-code"]
+    assert read_observed_clients(str(db)) == prior_clients
+    assert path.read_text(encoding="utf-8") == prior_bytes
     temp_files = [p for p in path.parent.iterdir() if p.name.startswith(".observed-")]
     assert temp_files == [], "failed replace must clean up temporary files"
 
