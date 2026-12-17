@@ -484,6 +484,7 @@ def test_record_observed_client_ignores_unusable_names_directly(
     record_observed_client(str(db), bad_name)
 
     assert not observation_path(str(db)).exists()
+    assert not observation_path(str(db)).parent.exists()
     assert read_observed_clients(str(db)) == {}
 
 
