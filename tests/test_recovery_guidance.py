@@ -113,10 +113,11 @@ def test_every_planner_repair_kind_renders_a_human_step() -> None:
 
 
 def test_safe_resume_yields_no_steps(db: str) -> None:
-    decision = assess(db)  # nothing pending; but MCP provenance forces review
-    steps = human_steps_for(decision, run_id="run_1")
-    if decision.mode.value == "resume" and decision.safe:
-        assert steps == []
+    decision = assess(db)
+    assert decision.mode.value == "resume"
+    assert decision.safe
+    assert not decision.plan.steps
+    assert human_steps_for(decision, run_id="run_1", gate_configured=True) == []
 
 
 def test_uncertain_action_without_probe_names_the_exact_call(db: str) -> None:
@@ -140,12 +141,29 @@ def test_a_registered_probe_becomes_one_command(db: str) -> None:
     assert not any("continuum_reconcile_action" in t for t in steps)
 
 
-def test_human_review_points_at_confirm(db: str) -> None:
+def test_uncertain_action_precedes_human_review_and_gate(db: str) -> None:
+    from continuum.models import Origin
+
+    with SQLiteStorage(db) as store:
+        store.append_event(
+            "run_1",
+            EventType.TASK_UPDATED,
+            {"completed": 1, "total": 2, "pending": 1, "failed": 0},
+            source=Origin.EXTERNAL_AGENT,
+        )
     seed_uncertain(db)
-    decision = assess(db)  # external-agent style plan includes human_review
-    confirm = [t for t in human_steps_for(decision, run_id="run_1") if "confirm" in t]
-    if any(s.kind.value == "human_review" for s in decision.plan.steps):
-        assert confirm
+    decision = assess(db)
+
+    manual, review = human_steps_for(decision, run_id="run_1")
+    assert "continuum_reconcile_action" in manual
+    assert "continuum confirm run_1" in review
+
+    reconcile, confirm, gate = human_steps_for(
+        decision, run_id="run_1", probed_types=["send_invoice"], gate_configured=True
+    )
+    assert "continuum reconcile run_1" in reconcile
+    assert confirm == review
+    assert "continuum_intercept_action" in gate
 
 
 # --- the self-report note --------------------------------------------------------- #
