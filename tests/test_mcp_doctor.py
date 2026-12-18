@@ -1531,3 +1531,22 @@ def test_an_entry_in_a_well_formed_servers_container_is_returned(tmp_path: Path)
     settings.write_text(json.dumps({"mcpServers": {SERVER_NAME: entry}}), encoding="utf-8")
 
     assert doctor._entry_at(settings, "claude-code", "project", tmp_path) == entry
+
+
+def test_registration_database_handles_missing_and_incomplete_options() -> None:
+    from continuum.mcp.doctor import _registration_database
+
+    assert _registration_database({}, "claude-code") is None
+    for args in (["--verbose"], ["--db"]):
+        entry = {"command": "continuum-mcp", "args": args}
+        assert _registration_database(entry, "claude-code") is None
+
+
+def test_registration_database_reads_both_command_shapes() -> None:
+    from continuum.mcp.doctor import _registration_database
+
+    args = ["--verbose", "--db", "/tmp/c.db"]
+    split = {"command": "continuum-mcp", "args": args}
+    combined = {"command": ["continuum-mcp", *args]}
+    assert _registration_database(split, "claude-code") == "/tmp/c.db"
+    assert _registration_database(combined, "opencode") == "/tmp/c.db"
