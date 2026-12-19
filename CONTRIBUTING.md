@@ -239,7 +239,7 @@ The module-map figures in `README.md` are pinned with zero tolerance. Adding a
 test file means bumping the test-file count; adding a module means bumping the
 module count. That is intended behaviour, and the guard's own error message is
 the authority on which line to change, so do not duplicate it here.
-
+For the exact commands and documentation files to update when these counts change, see [Repository Counts](references/counts.md).
 ---
 
 ## Troubleshooting
