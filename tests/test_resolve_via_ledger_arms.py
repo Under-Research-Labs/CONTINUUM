@@ -6,12 +6,10 @@ from typing import Any
 import pytest
 
 from continuum.actions import idempotency as idemp_mod
-from continuum.actions.idempotency import ActionStatus, _resolve_via_ledger, stable_hash
+from continuum.actions.idempotency import _resolve_via_ledger, stable_hash
 
 
-def test_empty_anchored_leaves_returns_none(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_empty_anchored_leaves_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
     incoming_args: dict[str, Any] = {"record_id": "INV-9", "request_id": "REQ-1"}
     stored_args: dict[str, Any] = {"record_id": "INV-9", "request_id": "REQ-2"}
 
@@ -34,7 +32,7 @@ def test_empty_anchored_leaves_returns_none(
             "entry-1": {
                 "action_type": "sync_record",
                 "arguments": stored_args,
-                "status": ActionStatus.COMPLETED,
+                "status": "completed",
             }
         },
     )
@@ -56,12 +54,12 @@ def test_multiple_completed_entries_returns_none() -> None:
             {
                 "action_type": "send_email",
                 "arguments": args,
-                "status": ActionStatus.COMPLETED,
+                "status": "completed",
             },
             {
                 "action_type": "send_email",
                 "arguments": args,
-                "status": ActionStatus.COMPLETED,
+                "status": "completed",
             },
         ]
     }
@@ -83,7 +81,7 @@ def test_non_completed_only_entries_hits_backstop_and_returns_none() -> None:
             {
                 "action_type": "send_email",
                 "arguments": args,
-                "status": ActionStatus.PENDING,
+                "status": "pending",
             }
         ]
     }
@@ -105,7 +103,7 @@ def test_resolve_via_ledger_returns_expected_hash_on_match() -> None:
             {
                 "action_type": "archive_file",
                 "arguments": args,
-                "status": ActionStatus.COMPLETED,
+                "status": "completed",
             }
         ]
     }
