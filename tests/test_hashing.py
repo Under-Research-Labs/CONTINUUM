@@ -167,5 +167,5 @@ def test_canonical_sanitize_degrades_noncanonical_model_dump_values() -> None:
         def model_dump(self, *, mode: str) -> dict[str, object]:
             return {"amount": Decimal("1.5"), "name": "x"}
 
-        result = canonical_sanitize(_Stub())
+    result = canonical_sanitize(_Stub())
     assert result == {"amount": "Decimal('1.5')", "name": "x"}
