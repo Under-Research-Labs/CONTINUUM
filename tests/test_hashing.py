@@ -166,4 +166,12 @@ def test_canonical_sanitize_degrades_noncanonical_model_dump_values() -> None:
             assert mode == "json"
             return {"amount": Decimal("1.5"), "name": "x"}
 
-    assert canonical_sanitize(_Stub()) == {"amount": "Decimal('1.5')", "name": "x"}
+    
+    assert canonical_sanitize(_Stub()) == {
+        "amount": "Decimal('1.5')",
+        "name": "x",
+    }
+
+
+
+
