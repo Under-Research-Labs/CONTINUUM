@@ -159,3 +159,11 @@ def test_canonical_sanitize_converts_model_dump_values() -> None:
     assert got == canonical_sanitize(goal.model_dump(mode="json"))
     assert got["description"] == "Analyze 10,000 documents"
     assert got["version"] == 3
+
+def test_canonical_sanitize_degrades_noncanonical_model_dump_values() -> None:
+    class _Stub:
+        def model_dump(self, *, mode: str) -> dict[str, object]:
+            assert mode == "json"
+            return {"amount": Decimal("1.5"), "name": "x"}
+
+    assert canonical_sanitize(_Stub()) == {"amount": "Decimal('1.5')", "name": "x"}
