@@ -76,6 +76,14 @@ def test_derive_memory_key_strips_whitespace() -> None:
     assert rendered == clean
 
 
+def test_derive_memory_key_rejects_template_without_memory_prefix() -> None:
+    with pytest.raises(GateConfigError, match="mem:"):
+        derive_memory_key(
+            {"store_id": "pgvector", "tenant": "acme", "record_key": "rec-1"},
+            template="invoice:{store_id}:{tenant}:{record_key}",
+        )
+
+
 def test_render_key_for_memory_template() -> None:
     rendered = render_key(
         "mem:{store_id}:{tenant}:{record_key}",
