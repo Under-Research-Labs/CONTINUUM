@@ -1129,6 +1129,13 @@ def cmd_validate(args: argparse.Namespace, storage: Storage, out: Any, err: Any)
         text += "\n\n" + pins_text
     liveness = _liveness_advisory(storage, args.run_id)
     text += "\n\n" + _liveness_text(liveness)
+    if decision.budget_status and decision.budget_status.get("exhausted"):
+        text += "\n\nExhausted budgets:"
+        for item in decision.budget_status.get("exhausted_budgets", []):
+            text += (
+                f"\n  [!!] {item['budget_type']} {item['target']}: "
+                f"{item['attempts']}/{item['limit']} used (remaining={item['remaining']})"
+            )
     payload = {
         "run_id": decision.run_id,
         "mode": decision.mode.value,
@@ -1139,6 +1146,7 @@ def cmd_validate(args: argparse.Namespace, storage: Storage, out: Any, err: Any)
         "human_steps": steps,
         "constraint_pins": constraint_pins,
         "liveness": liveness,
+        "budget_status": decision.budget_status,
     }
     # Advisory health is intentionally not part of the payload above; use
     # dedicated health command or resume advisory key for the score.
@@ -1550,6 +1558,38 @@ def _workload_provider_name(args: argparse.Namespace) -> str | None:
     return provider_name
 
 
+def _engine_for_run(
+    run_id: str,
+    storage: Storage,
+    *,
+    strict_unknown: bool,
+) -> RecoveryEngine:
+    """Construct a RecoveryEngine wired with any on-disk ledger and budget config."""
+    ledger, _, _ = _discover_recovery_ledger(run_id, storage)
+    budgets_data: dict[str, Any] | None = None
+    try:
+        from continuum.budgets import DEFAULT_BUDGETS_PATH, load_budgets
+        from continuum.gate import load_gate_budget_config
+
+        gate_budget_cfg = load_gate_budget_config(Path(DEFAULT_GATE_CONFIG_PATH))
+        candidate_budgets_path = (
+            gate_budget_cfg.budgets_path
+            if gate_budget_cfg.budgets_path is not None
+            else Path(DEFAULT_BUDGETS_PATH)
+        )
+        if candidate_budgets_path.exists():
+            budgets_data = load_budgets(candidate_budgets_path)
+    except Exception:
+        budgets_data = None
+
+    return RecoveryEngine(
+        storage,
+        strict_unknown=strict_unknown,
+        ledger=ledger,
+        dependency_budgets=budgets_data,
+    )
+
+
 def cmd_resume(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
     """Report how a run may resume.
 
@@ -1672,7 +1712,11 @@ def cmd_resume(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -
             _emit(payload, msg, as_json=args.json, stream=out)
             return ExitCode.UNSAFE
 
-    engine = RecoveryEngine(storage, strict_unknown=not args.tolerate_unknown)
+    engine = _engine_for_run(
+        run_id,
+        storage,
+        strict_unknown=not args.tolerate_unknown,
+    )
     decision = engine.assess(
         run_id,
         current_environment=_environment(args, run_id),
@@ -1766,6 +1810,13 @@ def cmd_resume(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -
         text += "\n\n" + pins_text
     liveness = _liveness_advisory(storage, run_id)
     text += "\n\n" + _liveness_text(liveness)
+    if decision.budget_status and decision.budget_status.get("exhausted"):
+        text += "\n\nExhausted budgets:"
+        for item in decision.budget_status.get("exhausted_budgets", []):
+            text += (
+                f"\n  [!!] {item['budget_type']} {item['target']}: "
+                f"{item['attempts']}/{item['limit']} used (remaining={item['remaining']})"
+            )
     payload = {
         "run_id": decision.run_id,
         "goal": storage.get_run(run_id).goal,
@@ -1790,6 +1841,7 @@ def cmd_resume(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -
         "advisory": advisory,
         "constraint_pins": constraint_pins,
         "liveness": liveness,
+        "budget_status": decision.budget_status,
     }
     _emit(
         payload,
@@ -1909,7 +1961,11 @@ def cmd_confirm(args: argparse.Namespace, storage: Storage, out: Any, err: Any) 
         source=Origin.HUMAN,
     )
 
-    engine = RecoveryEngine(storage, strict_unknown=not args.tolerate_unknown)
+    engine = _engine_for_run(
+        args.run_id,
+        storage,
+        strict_unknown=not args.tolerate_unknown,
+    )
     decision = engine.assess(
         args.run_id,
         current_environment=_environment(args, args.run_id),
@@ -2072,6 +2128,54 @@ def cmd_review(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -
     return ExitCode.OK
 
 
+def _discover_recovery_ledger(
+    run_id: str,
+    storage: Storage,
+    *,
+    config_path: Path | None = None,
+    ledger_dir: str | None = None,
+) -> tuple[Any | None, list[Any], str | None]:
+    """Locate a RecoveryLedger for ``run_id`` from explicit or standard paths."""
+    from continuum.recovery.ledger import FileLedgerBackend, RecoveryLedger
+
+    explicit_dir = ledger_dir or os.environ.get("CONTINUUM_LEDGER_DIR")
+    if explicit_dir:
+        try:
+            ledger = RecoveryLedger(FileLedgerBackend(str(explicit_dir)))
+            return ledger, ledger.entries(run_id), None
+        except Exception as exc:
+            return None, [], f"warning: recovery ledger unreadable: {exc}"
+
+    candidates: list[Path] = []
+    if config_path is not None:
+        cfg_parent = config_path.resolve().parent
+        candidates.extend([cfg_parent / "ledger", cfg_parent])
+    candidates.extend([Path(".continuum/ledger"), Path(".continuum")])
+    if hasattr(storage, "storage_dir"):
+        candidates.extend([storage.storage_dir / "ledger", storage.storage_dir])
+
+    seen: set[Path] = set()
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except Exception:
+            resolved = cand
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if not cand.is_dir():
+            continue
+        backend = FileLedgerBackend(str(cand))
+        try:
+            entries = backend.load(run_id)
+            if entries:
+                ledger = RecoveryLedger(backend)
+                return ledger, ledger.entries(run_id), None
+        except Exception as exc:
+            return None, [], f"warning: recovery ledger unreadable: {exc}"
+    return None, [], None
+
+
 def cmd_budget(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
     """Report retry-budget usage per action type (issue #240), per
     authorization (issue #413), and per dependency (issue #1460). Read-only."""
@@ -2086,9 +2190,7 @@ def cmd_budget(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -
     )
     from continuum.recovery.ledger import (
         HUMAN_REQUIRED,
-        FileLedgerBackend,
         LedgerEntryKind,
-        RecoveryLedger,
         resolve_scope,
     )
 
@@ -2154,48 +2256,15 @@ def cmd_budget(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -
 
     # Per-dependency recovery budgets (issue #1428, #1460): read from recovery ledger
     # and dependency_budgets section in budgets.json.
-    ledger_instance: RecoveryLedger | None = None
-    ledger_entries: list[Any] = []
-    ledger_dir = getattr(args, "ledger_dir", None)
-    if not ledger_dir:
-        ledger_dir = os.environ.get("CONTINUUM_LEDGER_DIR")
-    if ledger_dir:
-        try:
-            ledger_instance = RecoveryLedger(FileLedgerBackend(str(ledger_dir)))
-            ledger_entries = ledger_instance.entries(args.run_id)
-        except Exception as exc:
-            ledger_entries = []
-            print(f"warning: recovery ledger unreadable: {exc}", file=err)
-    else:
-        candidates: list[Path] = []
-        if getattr(args, "config", None):
-            cfg_parent = Path(args.config).resolve().parent
-            candidates.extend([cfg_parent / "ledger", cfg_parent])
-        candidates.extend([Path(".continuum/ledger"), Path(".continuum")])
-        if hasattr(storage, "storage_dir"):
-            candidates.extend([storage.storage_dir / "ledger", storage.storage_dir])
-        seen: set[Path] = set()
-        for cand in candidates:
-            try:
-                resolved = cand.resolve()
-            except Exception:
-                resolved = cand
-            if resolved in seen:
-                continue
-            seen.add(resolved)
-            if not cand.is_dir():
-                continue
-            backend = FileLedgerBackend(str(cand))
-            try:
-                entries = backend.load(args.run_id)
-                if entries:
-                    ledger_instance = RecoveryLedger(backend)
-                    ledger_entries = ledger_instance.entries(args.run_id)
-                    break
-            except Exception as exc:
-                ledger_entries = []
-                print(f"warning: recovery ledger unreadable: {exc}", file=err)
-                break
+    cfg_path = Path(args.config) if getattr(args, "config", None) else None
+    _, ledger_entries, ledger_warn = _discover_recovery_ledger(
+        args.run_id,
+        storage,
+        config_path=cfg_path,
+        ledger_dir=getattr(args, "ledger_dir", None),
+    )
+    if ledger_warn:
+        print(ledger_warn, file=err)
 
     dep_candidates: set[str] = set()
     dep_section = raw.get(DEPENDENCY_BUDGETS_KEY)
@@ -2737,6 +2806,161 @@ def cmd_merge(args: argparse.Namespace, storage: Storage, out: Any, err: Any) ->
     }
     _emit(payload, text, as_json=args.json, stream=out, palette=getattr(args, "_palette", None))
     return ExitCode.OK
+
+
+def _load_amend_json_arg(
+    raw_json: str | None,
+    json_file: str | None,
+    *,
+    label: str,
+) -> dict[str, Any]:
+    if raw_json is not None and json_file is not None:
+        raise ValueError(f"specify at most one of {label} or --payload-file")
+    if json_file is not None:
+        loaded = json.loads(Path(json_file).read_text(encoding="utf-8"))
+    elif raw_json is not None:
+        loaded = json.loads(raw_json)
+    else:
+        return {}
+    if not isinstance(loaded, dict):
+        raise ValueError(f"{label} must decode to a JSON object")
+    return loaded
+
+
+def _run_amend_cli(
+    args: argparse.Namespace,
+    storage: Storage,
+    out: Any,
+    err: Any,
+    *,
+    operation: str,
+) -> int:
+    from continuum.recovery.amend import amend_run, parse_refusal_target
+    from continuum.recovery.gate import EditPreconditionError
+
+    storage.get_run(args.run_id)
+    carry_forward = list(getattr(args, "carry_forward", None) or [])
+    try:
+        refusal = parse_refusal_target(
+            edit_type=getattr(args, "refusal", None),
+            anchor=getattr(args, "anchor", None),
+            refusal_file=getattr(args, "refusal_file", None),
+        )
+        amend_kwargs: dict[str, Any] = {
+            "operation": operation,
+            "reason": getattr(args, "reason", "") or "",
+            "refusal": refusal,
+            "carry_forward": carry_forward,
+            "allow_partial": bool(getattr(args, "allow_partial", False)),
+        }
+        if operation == "remove-event":
+            amend_kwargs["sequence"] = getattr(args, "sequence", None)
+            amend_kwargs["event_id"] = getattr(args, "event_id", None)
+        elif operation == "insert-event":
+            amend_kwargs["event_type"] = args.event_type
+            amend_kwargs["payload"] = _load_amend_json_arg(
+                getattr(args, "payload", None),
+                getattr(args, "payload_file", None),
+                label="--payload",
+            )
+            amend_kwargs["after_sequence"] = getattr(args, "after_sequence", None)
+            amend_kwargs["before_sequence"] = getattr(args, "before_sequence", None)
+            amend_kwargs["after_event_id"] = getattr(args, "after_event_id", None)
+            amend_kwargs["before_event_id"] = getattr(args, "before_event_id", None)
+            amend_kwargs["causer_event_id"] = getattr(args, "causer_event_id", None)
+        else:
+            raw_patch = getattr(args, "patch", None)
+            raw_payload = getattr(args, "payload", None)
+            payload_file = getattr(args, "payload_file", None)
+            if raw_patch is not None and (raw_payload is not None or payload_file is not None):
+                raise ValueError("specify --patch or --payload/--payload-file, not both")
+            if raw_patch is not None:
+                amend_kwargs["payload"] = _load_amend_json_arg(raw_patch, None, label="--patch")
+                amend_kwargs["patch"] = True
+            elif raw_payload is not None or payload_file is not None:
+                amend_kwargs["payload"] = _load_amend_json_arg(
+                    raw_payload, payload_file, label="--payload"
+                )
+                amend_kwargs["patch"] = False
+            else:
+                raise ValueError("modify-payload requires --patch, --payload, or --payload-file")
+            amend_kwargs["sequence"] = getattr(args, "sequence", None)
+            amend_kwargs["event_id"] = getattr(args, "event_id", None)
+
+        result = amend_run(storage, args.run_id, **amend_kwargs)
+    except EditPreconditionError as exc:
+        rationale: dict[str, Any] = dict(exc.rationale)
+        refusal_text = _precondition_refusal_text(rationale, args.run_id)
+        refusal_payload: dict[str, Any] = {
+            "run_id": args.run_id,
+            "edit_type": exc.edit_type,
+            "refused": True,
+            "rationale": rationale,
+            "error": str(exc),
+        }
+        _emit(
+            refusal_payload,
+            refusal_text,
+            as_json=args.json,
+            stream=out,
+            palette=getattr(args, "_palette", None),
+        )
+        return ExitCode.ERROR
+    except (ValueError, json.JSONDecodeError) as exc:
+        print(f"error: {exc}", file=err)
+        return ExitCode.ERROR
+
+    status_line = f"[ok] amendment {result.amendment_event.event_id} sealed at seq {result.amendment_event.sequence}"
+    if result.refusal_resolved is True:
+        status_line += " (refusal preconditions resolved)"
+    elif result.refusal_resolved is False:
+        status_line += " (partial amendment; refusal preconditions remain)"
+    text = (
+        f"Amended {args.run_id} via {result.operation} on target seq {result.target_sequence} "
+        f"({result.target_event_id}); recomputed {result.recomputed_count} event(s) from seq "
+        f"{result.recomputed_from_sequence}.\n{status_line}"
+    )
+    payload = {
+        "run_id": result.run_id,
+        "operation": result.operation,
+        "reason": result.reason,
+        "target_sequence": result.target_sequence,
+        "target_event_id": result.target_event_id,
+        "recomputed_from_sequence": result.recomputed_from_sequence,
+        "recomputed_count": result.recomputed_count,
+        "amendment_event_id": result.amendment_event.event_id,
+        "amendment_sequence": result.amendment_event.sequence,
+        "before": result.before,
+        "after": result.after,
+        "diff": result.diff,
+        **(
+            {"refusal_resolved": result.refusal_resolved}
+            if result.refusal_resolved is not None
+            else {}
+        ),
+        **(
+            {"remaining_rationale": result.remaining_rationale}
+            if result.remaining_rationale is not None
+            else {}
+        ),
+    }
+    _emit(payload, text, as_json=args.json, stream=out, palette=getattr(args, "_palette", None))
+    return ExitCode.OK
+
+
+def cmd_amend_remove(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
+    """Remove a live event and recompute downstream hashes (issue #2167)."""
+    return _run_amend_cli(args, storage, out, err, operation="remove-event")
+
+
+def cmd_amend_insert(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
+    """Insert a corrective event into the live chain and recompute hashes (issue #2167)."""
+    return _run_amend_cli(args, storage, out, err, operation="insert-event")
+
+
+def cmd_amend_modify(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
+    """Modify a live event payload and recompute downstream hashes (issue #2167)."""
+    return _run_amend_cli(args, storage, out, err, operation="modify-payload")
 
 
 def cmd_checkpoint(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
@@ -3609,10 +3833,12 @@ def cmd_precompact(args: argparse.Namespace, storage: Storage, out: Any, err: An
 
 def cmd_gateway(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
     """Run the enforcing HTTP gateway (issue #213 seam 4). Long-running."""
+    from continuum.gate import load_gate_authorizations, load_gate_config
     from continuum.gateway import (
         DEFAULT_GATEWAY_CONFIG_PATH,
         GatewayConfigError,
         GatewayServer,
+        load_gateway_audit_config,
         load_gateway_config,
         load_gateway_tenant,
     )
@@ -3632,10 +3858,25 @@ def cmd_gateway(args: argparse.Namespace, storage: Storage, out: Any, err: Any) 
         return ExitCode.ERROR
 
     bound_tenant = getattr(args, "tenant", None) or load_gateway_tenant(config_path)
+    audit_events = load_gateway_audit_config(config_path)
+    gate_cfg_path = Path(DEFAULT_GATE_CONFIG_PATH)
+    gate_tools = load_gate_config(gate_cfg_path)
+    gate_authz = load_gate_authorizations(gate_cfg_path)
+    has_method_rules = bool(gate_authz) or any(
+        isinstance(spec, dict) and spec.get("allowed_methods") is not None
+        for spec in (gate_tools or {}).values()
+    )
     active = storage.get_active_run()
     run_id = args.run_id or (active.run_id if active else None)
     server = GatewayServer(
-        lambda: open_storage(args.db), run_id, routes, port=args.port, bound_tenant=bound_tenant
+        lambda: open_storage(args.db),
+        run_id,
+        routes,
+        port=args.port,
+        bound_tenant=bound_tenant,
+        gate_config=gate_tools if has_method_rules else None,
+        authorizations=gate_authz if has_method_rules else None,
+        audit_events=audit_events,
     )
     print(
         f"CONTINUUM gateway listening on 127.0.0.1:{server.port} "
@@ -4599,6 +4840,8 @@ def cmd_gate(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
     caller must not proceed.
     """
     from continuum.actions.ledger import fold_action_events
+    from continuum.budgets import DEFAULT_BUDGETS_PATH, BudgetConfigError, load_budgets
+    from continuum.gate import load_gate_budget_config
 
     if args.payload_file:
         raw_text = Path(args.payload_file).read_text(encoding="utf-8")
@@ -4621,10 +4864,26 @@ def cmd_gate(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
     config_path = Path(args.config) if args.config else Path(DEFAULT_GATE_CONFIG_PATH)
     try:
         config = load_gate_config(config_path)
+        budget_settings = load_gate_budget_config(config_path)
         second_model = load_second_model_config(config_path)
     except GateConfigError as exc:
         print(f"gate: {exc}; denying until it is fixed", file=err)
         return 2
+
+    check_mode = bool(getattr(args, "check", False))
+    budgets_path = budget_settings.budgets_path
+    if check_mode and budgets_path is None:
+        default_budgets = Path(DEFAULT_BUDGETS_PATH)
+        if default_budgets.exists():
+            budgets_path = default_budgets
+
+    raw_budgets: dict[str, Any] | None = None
+    if budgets_path is not None:
+        try:
+            raw_budgets = load_budgets(budgets_path)
+        except BudgetConfigError as exc:
+            print(f"gate: budget registry invalid: {exc}; denying until it is fixed", file=err)
+            return 2
 
     if not isinstance(raw, dict):
         _emit(
@@ -4651,6 +4910,17 @@ def cmd_gate(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
     history = storage.read_all_events(run_id) if run_id is not None else []
     actions_by_key = fold_action_events(history)
     consumed = collect_consumed_authorities(history)
+    ledger_instance: Any | None = None
+    if run_id is not None and (raw_budgets is not None or check_mode):
+        ledger_instance, _, ledger_warn = _discover_recovery_ledger(
+            run_id,
+            storage,
+            config_path=config_path,
+            ledger_dir=getattr(args, "ledger_dir", None),
+        )
+        if ledger_warn:
+            print(ledger_warn, file=err)
+
     raw_reasoning = raw.get("reasoning") or raw.get("primary_reasoning")
     primary_reasoning = str(raw_reasoning) if raw_reasoning is not None else None
     decision = gate_decide(
@@ -4660,11 +4930,65 @@ def cmd_gate(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
         run_id=run_id or "",
         actions_by_key=actions_by_key,
         consumed_authorities=consumed,
+        events=history,
+        budgets=raw_budgets,
+        budget_mode=budget_settings.budget_mode,
+        recovery_ledger=ledger_instance,
         second_model=second_model,
         primary_reasoning=primary_reasoning,
     )
+
+    if check_mode:
+        spec = config.get(tool_name) if config else None
+        action_type = (spec.get("action_type") or tool_name) if spec else tool_name
+        b_status = decision.budget_status or {
+            "budget_mode": budget_settings.budget_mode,
+            "exhausted": False,
+            "reason": "",
+            "checks": [],
+            "exhausted_budgets": [],
+        }
+        exhausted = bool(b_status.get("exhausted"))
+        budget_allowed = (not exhausted) or budget_settings.budget_mode == "advisory_only"
+        lines = [
+            f"gate check: {tool_name} (action_type={action_type}, mode={b_status.get('budget_mode')})"
+        ]
+        if b_status.get("checks"):
+            for row in b_status["checks"]:
+                mark = "[!!] BUDGET_EXHAUSTED" if row["exhausted"] else "[ok]"
+                lines.append(
+                    f"  {mark} {row['budget_type']} {row['target']}: "
+                    f"{row['attempts']}/{row['limit']} used, {row['remaining']} remaining"
+                )
+        else:
+            lines.append("  [ok] no budgets configured for this action")
+        lines.append(f"  gate_verdict: {'allow' if decision.allow else 'deny'} ({decision.reason})")
+        check_payload = {
+            "tool": tool_name,
+            "action_type": action_type,
+            "allow": budget_allowed,
+            "gate_allow": decision.allow,
+            "reason": b_status.get("reason") or decision.reason,
+            "gate_reason": decision.reason,
+            "budget_status": b_status,
+        }
+        if not budget_allowed:
+            print(f"[!!] deny: {check_payload['reason']}", file=err)
+        elif exhausted:
+            print(f"warning: {b_status.get('reason')}", file=err)
+        _emit(
+            check_payload,
+            "\n".join(lines),
+            as_json=args.json,
+            stream=out,
+            palette=getattr(args, "_palette", None),
+        )
+        return ExitCode.OK if budget_allowed else 2
+
     consensus_payload = decision.consensus.to_dict() if decision.consensus is not None else None
     if decision.allow:
+        if decision.budget_status and decision.budget_status.get("exhausted"):
+            print(f"warning: {decision.budget_status.get('reason')}", file=err)
         text_msg = f"[ok] allow: {decision.reason}"
         if decision.consensus is not None:
             text_msg += (
@@ -4676,13 +5000,17 @@ def cmd_gate(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
                 )
                 + f" conf={decision.consensus.confidence:.2f}]"
             )
+        allow_payload: dict[str, Any] = {
+            "allow": True,
+            "reason": decision.reason,
+            "tool": tool_name,
+        }
+        if consensus_payload is not None:
+            allow_payload["consensus"] = consensus_payload
+        if decision.budget_status is not None:
+            allow_payload["budget_status"] = decision.budget_status
         _emit(
-            {
-                "allow": True,
-                "reason": decision.reason,
-                "tool": tool_name,
-                **({"consensus": consensus_payload} if consensus_payload is not None else {}),
-            },
+            allow_payload,
             text_msg,
             as_json=args.json,
             stream=out,
@@ -4692,13 +5020,17 @@ def cmd_gate(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
     # A hook transport feeds stderr back to the model on a blocking exit, so
     # the actionable reason must live there; stdout keeps the machine view.
     print(f"[!!] deny: {decision.reason}", file=err)
+    deny_payload: dict[str, Any] = {
+        "allow": False,
+        "reason": decision.reason,
+        "tool": tool_name,
+    }
+    if consensus_payload is not None:
+        deny_payload["consensus"] = consensus_payload
+    if decision.budget_status is not None:
+        deny_payload["budget_status"] = decision.budget_status
     _emit(
-        {
-            "allow": False,
-            "reason": decision.reason,
-            "tool": tool_name,
-            **({"consensus": consensus_payload} if consensus_payload is not None else {}),
-        },
+        deny_payload,
         "",
         as_json=args.json,
         stream=out,
@@ -6275,6 +6607,136 @@ def build_parser() -> argparse.ArgumentParser:
         help="identifier to carry forward (repeatable: approval_id, key, action_id or sequence).",
     )
 
+    amend_cmd = add(
+        "amend",
+        cmd_amend_remove,
+        "Surgically amend a run's live event log to resolve gate refusals. Mutates storage.",
+    )
+    amend_sub = amend_cmd.add_subparsers(dest="amend_command", metavar="ACTION", required=True)
+
+    def _amend_common(p: argparse.ArgumentParser, func: Any) -> argparse.ArgumentParser:
+        with_run(p)
+        p.add_argument(
+            "--reason",
+            required=True,
+            help="operator rationale recorded on the AMENDMENT audit event.",
+        )
+        p.add_argument(
+            "--refusal",
+            choices=("fork", "restore", "merge"),
+            default=None,
+            help="refused edit type whose preconditions should be re-validated.",
+        )
+        p.add_argument(
+            "--anchor",
+            type=int,
+            default=None,
+            help="anchor sequence of the targeted refused edit.",
+        )
+        p.add_argument(
+            "--refusal-file",
+            dest="refusal_file",
+            default=None,
+            help="JSON file captured from a refused fork/restore/merge --json run.",
+        )
+        p.add_argument(
+            "--carry-forward",
+            dest="carry_forward",
+            action="append",
+            default=None,
+            help="identifier carried forward when validating the refusal (repeatable).",
+        )
+        p.add_argument(
+            "--allow-partial",
+            dest="allow_partial",
+            action="store_true",
+            help="allow multi-step amendments even while some refusal preconditions remain open.",
+        )
+        p.set_defaults(func=func)
+        return p
+
+    amend_remove = _amend_common(
+        amend_sub.add_parser(
+            "remove-event",
+            help="Remove a live event by sequence or event_id and recompute hashes.",
+            parents=[json_parent],
+        ),
+        cmd_amend_remove,
+    )
+    amend_remove_target = amend_remove.add_mutually_exclusive_group(required=True)
+    amend_remove_target.add_argument(
+        "--sequence", type=int, default=None, help="live event sequence number to remove."
+    )
+    amend_remove_target.add_argument(
+        "--event-id", dest="event_id", default=None, help="live event_id to remove."
+    )
+
+    amend_insert = _amend_common(
+        amend_sub.add_parser(
+            "insert-event",
+            help="Insert a missing event into the live chain and recompute hashes.",
+            parents=[json_parent],
+        ),
+        cmd_amend_insert,
+    )
+    amend_insert.add_argument(
+        "--event-type",
+        dest="event_type",
+        required=True,
+        help="EventType name to insert (e.g. ACTION_RECONCILED, APPROVAL_REVOKED).",
+    )
+    amend_insert.add_argument("--payload", default=None, help="JSON payload object.")
+    amend_insert.add_argument(
+        "--payload-file", dest="payload_file", default=None, help="path to JSON payload file."
+    )
+    amend_insert_pos = amend_insert.add_mutually_exclusive_group()
+    amend_insert_pos.add_argument(
+        "--after-sequence",
+        dest="after_sequence",
+        type=int,
+        default=None,
+        help="insert after sequence N.",
+    )
+    amend_insert_pos.add_argument(
+        "--before-sequence",
+        dest="before_sequence",
+        type=int,
+        default=None,
+        help="insert before sequence N.",
+    )
+    amend_insert_pos.add_argument(
+        "--after-event-id", dest="after_event_id", default=None, help="insert after event_id."
+    )
+    amend_insert_pos.add_argument(
+        "--before-event-id", dest="before_event_id", default=None, help="insert before event_id."
+    )
+    amend_insert.add_argument(
+        "--causer-event-id", dest="causer_event_id", default=None, help="optional causer_event_id."
+    )
+
+    amend_modify = _amend_common(
+        amend_sub.add_parser(
+            "modify-payload",
+            help="Replace or patch a live event's payload and recompute hashes.",
+            parents=[json_parent],
+        ),
+        cmd_amend_modify,
+    )
+    amend_modify_target = amend_modify.add_mutually_exclusive_group(required=True)
+    amend_modify_target.add_argument(
+        "--sequence", type=int, default=None, help="live event sequence number to modify."
+    )
+    amend_modify_target.add_argument(
+        "--event-id", dest="event_id", default=None, help="live event_id to modify."
+    )
+    amend_modify.add_argument("--payload", default=None, help="full replacement JSON payload.")
+    amend_modify.add_argument(
+        "--patch", default=None, help="JSON merge-patch to apply to existing payload."
+    )
+    amend_modify.add_argument(
+        "--payload-file", dest="payload_file", default=None, help="path to JSON payload file."
+    )
+
     compact = with_env(
         with_run(add("compact", cmd_compact, "Archive the pre-anchor log prefix. Mutates storage."))
     )
@@ -6636,6 +7098,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--config",
         default=None,
         help=f"gate registry path (default: {DEFAULT_GATE_CONFIG_PATH}).",
+    )
+    gate.add_argument(
+        "--check",
+        action="store_true",
+        help="show budget status for a proposed action.",
+    )
+    gate.add_argument(
+        "--ledger-dir",
+        default=None,
+        help="directory holding the recovery ledger for dependency budgets.",
     )
 
     hooks = add("hooks", cmd_hooks_install, "Manage host-side observation hooks.")

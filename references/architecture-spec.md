@@ -106,7 +106,7 @@ Turn agent output into structured state deltas.
 - Append-only, hash-chained: each event stores the digest of the prior event,
   so tampering is detectable.
 - verify() re-walks the chain and localizes the first corrupted event.
-- 60 event types span the full lifecycle. The complete set:
+- 61 event types span the full lifecycle. The complete set:
   RUN_STARTED, RUN_COMPLETED, RUN_ABORTED, TASK_UPDATED,
   RUN_FORKED, RUN_RESTORED, RUN_MERGED, TOOL_CALLED,
   TOOL_COMPLETED, TOOL_FAILED, DECISION_CREATED,
@@ -119,7 +119,7 @@ Turn agent output into structured state deltas.
   RECOVERY_COMPLETED, RECOVERY_BLOCKED, REVIEW_CONFIRMED,
   REASONING_SUMMARY, EVENT_LOG_ANCHORED, PERCEPTION_OBSERVED,
   BRANCH_RESOLVED, ACTION_RECORDED, ACTION_RECONCILED,
-  ACTION_COMPENSATED, GRANT_DENIED, LIVENESS_SILENCE_DETECTED,
+  ACTION_COMPENSATED, AMENDMENT, GRANT_DENIED, LIVENESS_SILENCE_DETECTED,
   LIVENESS_RECOVERED, RISK_OBSERVED, AUTHORITY_CONSUMED,
   AUTHORITY_RECONCILED, ATTEMPT_LESSON, TRAJECTORY_REPORT,
   PLAN_UPSERT, MEMORY_TOMBSTONED, NOTIFICATION_SENT,

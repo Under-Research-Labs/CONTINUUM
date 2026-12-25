@@ -2235,29 +2235,22 @@ def build_server(
         replacement: dict[str, Any] | None = None,
         carry_forward: list[str] | None = None,
     ) -> str:
-        """Apply a controlled event amendment when amendment support is available."""
+        """Apply a controlled event amendment to the live event log."""
+        from continuum.recovery.amend import AmendOperation, amend_run
+
         ctx.storage.get_run(run_id)
-        if operation not in ("remove", "insert", "modify"):
+        operation_map: dict[str, AmendOperation] = {
+            "remove": "remove-event",
+            "remove-event": "remove-event",
+            "insert": "insert-event",
+            "insert-event": "insert-event",
+            "modify": "modify-payload",
+            "modify-payload": "modify-payload",
+        }
+        mapped_operation = operation_map.get(operation)
+        if mapped_operation is None:
             raise ValueError(
                 f"invalid amendment operation {operation!r}; expected remove, insert, or modify"
-            )
-        try:
-            from continuum.recovery.amend import (  # type: ignore[import-not-found]
-                AmendOperation,
-                AmendRefusalError,
-                amend_run,
-            )
-        except ImportError:
-            return _json(
-                {
-                    "run_id": run_id,
-                    "operation": operation,
-                    "target_event_id": target_event_id,
-                    "amended": False,
-                    "refused": True,
-                    "supported": False,
-                    "error": "event amendment engine (continuum.recovery.amend) is not available in this build",
-                }
             )
 
         payload_arg: dict[str, Any] | None = None
@@ -2271,7 +2264,7 @@ def build_server(
             result = amend_run(
                 ctx.storage,
                 run_id,
-                operation=AmendOperation(operation),
+                operation=mapped_operation,
                 reason=reason,
                 event_id=target_event_id,
                 event_type=event_type_arg,
@@ -2279,7 +2272,7 @@ def build_server(
                 source=Origin.HUMAN,
                 carry_forward=carry_forward,
             )
-        except AmendRefusalError as exc:
+        except ValueError as exc:
             return _json(
                 {
                     "run_id": run_id,
@@ -2290,16 +2283,26 @@ def build_server(
                     "error": str(exc),
                 }
             )
-        return _json(
-            {
-                "run_id": run_id,
-                "operation": operation,
-                "target_event_id": target_event_id,
-                "amended": True,
-                "anchor": result.anchor,
-                "amended_event_id": result.amended_event_id,
-            }
-        )
+        payload: dict[str, Any] = {
+            "run_id": result.run_id,
+            "operation": result.operation,
+            "reason": result.reason,
+            "target_sequence": result.target_sequence,
+            "target_event_id": result.target_event_id,
+            "recomputed_from_sequence": result.recomputed_from_sequence,
+            "recomputed_count": result.recomputed_count,
+            "amendment_event_id": result.amendment_event.event_id,
+            "amendment_sequence": result.amendment_event.sequence,
+            "before": result.before,
+            "after": result.after,
+            "diff": result.diff,
+            "amended": True,
+        }
+        if result.refusal_resolved is not None:
+            payload["refusal_resolved"] = result.refusal_resolved
+        if result.remaining_rationale is not None:
+            payload["remaining_rationale"] = result.remaining_rationale
+        return _json(payload)
 
     if os.environ.get("CONTINUUM_MCP_SLIM") == "1":
         keep = {"continuum_resume", "continuum_validate", "continuum_list_actions"}

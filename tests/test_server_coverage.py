@@ -568,33 +568,38 @@ def test_mcp_main_reraises_unrelated_module_not_found(
 # --------------------------------------------------------------------------- #
 
 
-class _StubAmendRefusalError(Exception):
-    """Stands in for ``continuum.recovery.amend.AmendRefusalError``."""
-
-
 @pytest.fixture
 def amend_engine(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """Install a stand-in ``continuum.recovery.amend`` and record how it is called."""
-    import enum
     import types
     from types import SimpleNamespace
+    from typing import Literal
 
     calls: dict[str, Any] = {"refuse": None}
-
-    class _Operation(enum.StrEnum):
-        REMOVE = "remove"
-        INSERT = "insert"
-        MODIFY = "modify"
 
     def amend_run(storage: Any, run_id: str, **kwargs: Any) -> Any:
         calls["kwargs"] = kwargs
         if calls["refuse"] is not None:
-            raise _StubAmendRefusalError(calls["refuse"])
-        return SimpleNamespace(anchor=7, amended_event_id="ev_new")
+            raise ValueError(calls["refuse"])
+        target_event_id = kwargs.get("event_id") or ""
+        return SimpleNamespace(
+            run_id=run_id,
+            operation=kwargs["operation"],
+            reason=kwargs["reason"],
+            target_sequence=7,
+            target_event_id=target_event_id,
+            recomputed_from_sequence=2,
+            recomputed_count=3,
+            amendment_event=SimpleNamespace(event_id="ev_new", sequence=8),
+            before=None,
+            after=None,
+            diff={},
+            refusal_resolved=None,
+            remaining_rationale=None,
+        )
 
     module = types.ModuleType("continuum.recovery.amend")
-    module.AmendOperation = _Operation  # type: ignore[attr-defined]
-    module.AmendRefusalError = _StubAmendRefusalError  # type: ignore[attr-defined]
+    module.AmendOperation = Literal  # type: ignore[attr-defined]
     module.amend_run = amend_run  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "continuum.recovery.amend", module)
     return calls
@@ -604,7 +609,7 @@ def amend_engine(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 async def test_amend_reports_the_engine_result_and_passes_a_human_source(
     server_ctx: tuple[Any, Any], amend_engine: dict[str, Any]
 ) -> None:
-    """A successful amendment reports the anchor and the new event id (#2433)."""
+    """A successful amendment reports the engine result and the new audit event (#2433)."""
     from continuum.events import Origin
 
     server, _ = server_ctx
@@ -621,14 +626,21 @@ async def test_amend_reports_the_engine_result_and_passes_a_human_source(
 
     assert payload == {
         "run_id": "run_1",
-        "operation": "remove",
+        "operation": "remove-event",
+        "reason": "drop it",
+        "target_sequence": 7,
         "target_event_id": "ev_1",
+        "recomputed_from_sequence": 2,
+        "recomputed_count": 3,
+        "amendment_event_id": "ev_new",
+        "amendment_sequence": 8,
+        "before": None,
+        "after": None,
+        "diff": {},
         "amended": True,
-        "anchor": 7,
-        "amended_event_id": "ev_new",
     }
     kwargs = amend_engine["kwargs"]
-    assert kwargs["operation"].value == "remove"
+    assert kwargs["operation"] == "remove-event"
     assert kwargs["event_id"] == "ev_1"
     assert kwargs["reason"] == "drop it"
     assert kwargs["carry_forward"] == ["p1"]
@@ -653,6 +665,7 @@ async def test_amend_uses_the_replacement_payload_when_it_is_a_dict(
         replacement={"type": "task_updated", "payload": {"completed": 5}},
     )
 
+    assert amend_engine["kwargs"]["operation"] == "modify-payload"
     assert amend_engine["kwargs"]["event_type"] == "task_updated"
     assert amend_engine["kwargs"]["payload"] == {"completed": 5}
 
@@ -673,6 +686,7 @@ async def test_amend_uses_the_whole_replacement_when_its_payload_is_not_a_dict(
         replacement=replacement,
     )
 
+    assert amend_engine["kwargs"]["operation"] == "insert-event"
     assert amend_engine["kwargs"]["event_type"] == "task_updated"
     assert amend_engine["kwargs"]["payload"] == replacement
 
@@ -681,7 +695,7 @@ async def test_amend_uses_the_whole_replacement_when_its_payload_is_not_a_dict(
 async def test_amend_reports_a_refusal_from_the_engine(
     server_ctx: tuple[Any, Any], amend_engine: dict[str, Any]
 ) -> None:
-    """An ``AmendRefusalError`` becomes a structured, unamended refusal (#2433)."""
+    """A ValueError from the engine becomes a structured, unamended refusal (#2433)."""
     amend_engine["refuse"] = "preconditions are unaccounted"
     server, _ = server_ctx
     await _seed_run(server)
