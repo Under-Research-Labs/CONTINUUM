@@ -1,4 +1,4 @@
-﻿"""Pin the gate registry loader's refusal arms (#2250).
+"""Pin the gate registry loader's refusal arms (#2250).
 
 ``load_gate_config`` distinguishes an absent registry (``None``) from one
 that exists and is broken: the latter raises ``GateConfigError`` naming the
@@ -232,10 +232,13 @@ def test_decide_core_memory_foreign_lookup_exception_falls_back(
 ) -> None:
     from continuum import gate
 
+    calls: list[tuple[str, str]] = []
+
     class _FailingStorage:
         supports_action_index = True
 
-        def foreign_action(self, _key: str, *, exclude_run: str) -> object:
+        def foreign_action(self, key: str, *, exclude_run: str) -> object:
+            calls.append((key, exclude_run))
             raise RuntimeError("index offline")
 
     monkeypatch.setattr(gate, "is_memory_key", lambda _key: True)
@@ -247,6 +250,8 @@ def test_decide_core_memory_foreign_lookup_exception_falls_back(
         actions_by_key={},
         storage=_FailingStorage(),
     )
+    assert len(calls) == 1
+    assert calls[0][1] == "run-1"
     assert decision.allow is False
     assert "has no ledger claim" in decision.reason
 
