@@ -23,7 +23,8 @@ from typing import Any
 
 import pytest
 
-from continuum.actions.ledger import ActionLedger
+from continuum.actions.ledger import ActionLedger, LedgerError
+from continuum.budgets import BudgetConfigError
 from continuum.checkpoint import CheckpointManager
 from continuum.environment import StaticProvider, capture
 from continuum.events import EventType
@@ -3366,3 +3367,188 @@ async def test_confirming_high_risk_action_returns_immediate_review(
         assert request.payload["immediate"] is True
         assert request.payload["parked"] is False
         assert not any(event.type is EventType.REVIEW_CONFIRMED for event in events)
+
+
+@pytest.mark.asyncio
+async def test_intercept_action_budget_config_error_returns_refusal_payload(
+    server_ctx: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, _ = server_ctx
+    await seed_run(server)
+
+    def _broken_budgets(_path: Path) -> dict[str, Any]:
+        raise BudgetConfigError("malformed budget registry")
+
+    monkeypatch.setattr("continuum.budgets.load_budgets", _broken_budgets)
+
+    payload = await call(
+        server,
+        "continuum_intercept_action",
+        run_id="run_1",
+        action_type="invoice.send",
+        arguments={"id": 1},
+    )
+    assert payload == {
+        "run_id": "run_1",
+        "action_type": "invoice.send",
+        "proceed": False,
+        "reason": "retry budget registry invalid: malformed budget registry",
+    }
+
+
+@pytest.mark.asyncio
+async def test_intercept_action_ledger_error_raises_tool_error(
+    server_ctx: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    server, _ = server_ctx
+    await seed_run(server)
+
+    def _refuse_claim(*_args: Any, **_kwargs: Any) -> Any:
+        raise LedgerError("ledger refused claim")
+
+    monkeypatch.setattr(ActionLedger, "claim", _refuse_claim)
+
+    with pytest.raises(ToolError, match="ledger refused claim"):
+        await server.call_tool(
+            "continuum_intercept_action",
+            {"run_id": "run_1", "action_type": "invoice.send", "arguments": {"id": 1}},
+            context=_ctx(TEST_CLIENT),
+        )
+
+
+@pytest.mark.asyncio
+async def test_validate_and_resume_fallback_on_constraint_pins_error(
+    server_ctx: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, _ = server_ctx
+    await seed_run(server)
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("recovery context unavailable")
+
+    monkeypatch.setattr("continuum.checkpoint.context.build_recovery_context", _boom)
+
+    expected = {"pins": {}, "flagged": [], "grace_seconds": None}
+    validate_payload = await call(server, "continuum_validate", run_id="run_1")
+    resume_payload = await call(server, "continuum_resume", run_id="run_1")
+    assert validate_payload["constraint_pins"] == expected
+    assert resume_payload["constraint_pins"] == expected
+
+
+@pytest.mark.asyncio
+async def test_validate_and_resume_fallback_on_liveness_advisory_error(
+    server_ctx: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, _ = server_ctx
+    await seed_run(server)
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("liveness unavailable")
+
+    monkeypatch.setattr("continuum.recovery.health.advisory_for_storage", _boom)
+
+    expected = {"breached": False, "silence_seconds": None}
+    validate_payload = await call(server, "continuum_validate", run_id="run_1")
+    resume_payload = await call(server, "continuum_resume", run_id="run_1")
+    assert validate_payload["liveness"] == expected
+    assert resume_payload["liveness"] == expected
+
+
+# --- failure arms named in #2483 --------------------------------------------- #
+
+
+def test_a_log_that_cannot_be_moved_leaves_the_original_error(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If quarantining the log fails, the disk error is the one the operator sees.
+
+    Swallowing it would report success on a database that never opened.
+    """
+    path = str(tmp_path / "agent.db")
+    SQLiteStorage(path).close()
+
+    _orphan_wal_sidecars(path)
+    wal_bytes = b"committed-but-not-checkpointed"
+    with open(f"{path}-wal", "wb") as wal:
+        wal.write(wal_bytes)
+
+    real_init = SQLiteStorage.__init__
+
+    def _fail_while_wal_present(self: Any, database: str, *args: Any, **kwargs: Any) -> None:
+        if os.path.exists(f"{database}-wal"):
+            raise sqlite3.OperationalError("disk I/O error")
+        real_init(self, database, *args, **kwargs)
+
+    def _cannot_replace(*args: Any, **kwargs: Any) -> None:
+        raise OSError("read-only file system")
+
+    SQLiteStorage.__init__ = _fail_while_wal_present  # type: ignore[method-assign]
+    monkeypatch.setattr(os, "replace", _cannot_replace)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+            _open_server_storage(path)
+    finally:
+        SQLiteStorage.__init__ = real_init  # type: ignore[method-assign]
+
+    # The log is still where SQLite left it, not under a name nothing looks for.
+    with open(f"{path}-wal", "rb") as wal:
+        assert wal.read() == wal_bytes
+
+
+@pytest.mark.asyncio
+async def test_restore_reports_a_refused_edit_precondition_as_a_refusal(
+    server_ctx: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A gated restore answers with the refusal payload, not a raised tool error."""
+    from continuum.recovery.gate import EditPreconditionError
+
+    server, _ = server_ctx
+    await seed_run(server)
+
+    def _refuse(*args: Any, **kwargs: Any) -> None:
+        raise EditPreconditionError(
+            "3 edits in the span are unaccounted for",
+            edit_type="restore",
+            derivation=None,
+            unaccounted=None,
+            rationale={"unaccounted": 3},
+        )
+
+    monkeypatch.setattr("continuum.recovery.restore.approve_restore", _refuse)
+    payload = await call(server, "continuum_restore", run_id="run_1", reason="test", anchor=0)
+
+    assert payload["refused"] is True
+    assert payload["run_id"] == "run_1"
+    assert payload["edit_type"] == "restore"
+    assert payload["rationale"] == {"unaccounted": 3}
+    assert "unaccounted" in payload["error"]
+
+
+@pytest.mark.asyncio
+async def test_complete_run_gives_up_when_a_writer_keeps_winning(
+    server_ctx: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Three concurrent writers in a row end the retry loop with the error.
+
+    The loop is bounded so a run with an unrelated writer in flight answers
+    instead of spinning; the last attempt re-raises instead of returning a
+    completion that was never written.
+    """
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    server, ctx = server_ctx
+    await seed_run(server)
+
+    calls = {"n": 0}
+
+    def _always_conflict(*args: Any, **kwargs: Any) -> Any:
+        calls["n"] += 1
+        raise ConcurrentWriteError("chain advanced under us")
+
+    monkeypatch.setattr(ctx.storage, "append_event", _always_conflict)
+
+    with pytest.raises(ToolError):
+        await call(server, "continuum_complete_run", run_id="run_1")
+    assert calls["n"] == 3

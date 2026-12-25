@@ -640,6 +640,24 @@ def test_the_handshake_command_follows_resolution() -> None:
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param(["server"], id="non-object-entry"),
+        pytest.param({"env": ["client"]}, id="non-object-env"),
+        pytest.param({"env": {"CONTINUUM_MCP_MUTATING_CLIENTS": " \t "}}, id="blank-alias"),
+        pytest.param({"env": {"CONTINUUM_MCP_MUTATING_CLIENTS": 42}}, id="non-string-alias"),
+    ],
+)
+def test_baked_client_ignores_malformed_registrations(entry: object) -> None:
+    assert doctor._baked_client(entry) is None
+
+
+def test_blank_alias_still_allows_the_primary_client_name() -> None:
+    env = {"CONTINUUM_MCP_MUTATING_CLIENTS": " ", "CONTINUUM_MCP_ALLOW": " cursor "}
+    assert doctor._baked_client({"env": env}) == "cursor"
+
+
 def _isolated_home(monkeypatch: Any, tmp_path: Path) -> Path:
     """Point ``~`` at an empty directory so only the cwd can hold a registration.
 
@@ -1495,6 +1513,95 @@ def test_find_registration_reads_a_global_registration_as_user_scope(
     assert found["baked_client"] == "global-name"
 
 
+@pytest.mark.parametrize(
+    ("first", "second", "framing", "warn"),
+    [
+        ("\n", "\n", r"LF (\n)", False),
+        ("\r\n", "\r\n", r"CRLF (\r\n)", True),
+        ("\n", "\r\n", r"mixed, last seen CRLF (\r\n)", True),
+        # Known bug: CRLF followed by LF loses the strict-client warning.
+        # Pin current behavior per #2484; the runtime fix is separate.
+        pytest.param(
+            "\r\n",
+            "\n",
+            r"mixed, last seen LF (\n)",
+            False,
+            id="crlf-then-lf-current-warning-gap",
+        ),
+    ],
+)
+def test_handshake_reports_actual_frame_endings(
+    first: str, second: str, framing: str, warn: bool
+) -> None:
+    body = (
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    if 'id' not in req:\n"
+        "        continue\n"
+        "    if req['method'] == 'initialize':\n"
+        "        result = {'serverInfo': {'name': 'stub'}, 'protocolVersion': '2024-11-05'}\n"
+        f"        ending = {first!r}\n"
+        "    else:\n"
+        "        result = {'tools': [{'name': 'example'}]}\n"
+        f"        ending = {second!r}\n"
+        "    frame = json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': result})\n"
+        "    sys.stdout.buffer.write((frame + ending).encode())\n"
+        "    sys.stdout.buffer.flush()\n"
+    )
+    command = _fake_server(body)
+    finding, notes = _check(command)
+
+    assert finding["status"] == "pass"
+    assert finding["command"] == command
+    assert finding["server"] == "stub"
+    assert finding["protocol_version"] == "2024-11-05"
+    assert finding["tools"] == ["example"]
+    assert "unknown version" in finding["detail"]
+    assert notes[0] == {
+        "check": "wire-framing",
+        "status": "info",
+        "detail": f"response frames end with {framing}",
+    }
+    assert [note["status"] for note in notes] == (["info", "warn"] if warn else ["info"])
+    if warn:
+        assert "rejected by strict NDJSON clients" in notes[1]["detail"]
+
+
+@pytest.mark.parametrize(
+    ("host", "entry", "expected"),
+    [
+        ("claude-code", None, None),
+        ("claude-code", {"command": "continuum-mcp", "args": [42]}, None),
+        ("claude-code", {"command": "continuum-mcp", "args": []}, None),
+        ("claude-code", {"command": "continuum-mcp", "args": ["--db"]}, None),
+        ("claude-code", {"command": "continuum-mcp", "args": ["--db", ""]}, None),
+        ("claude-code", {"command": "continuum-mcp", "args": ["--db", "a.db"]}, "a.db"),
+        ("opencode", {"command": []}, None),
+        ("opencode", {"command": ["continuum-mcp"]}, None),
+        ("opencode", {"command": ["continuum-mcp", "--db"]}, None),
+        ("opencode", {"command": ["continuum-mcp", "--db", ""]}, None),
+        ("opencode", {"command": ["continuum-mcp", "--db", 42]}, None),
+        ("opencode", {"command": ["continuum-mcp", "--db", "b.db"]}, "b.db"),
+    ],
+)
+def test_registration_database_handles_missing_and_valid_paths(
+    host: str, entry: Any, expected: str | None
+) -> None:
+    assert doctor._registration_database(entry, host) == expected
+
+
+@pytest.mark.parametrize("content", [None, {}, "not a list"])
+def test_tool_text_ignores_non_list_content(content: Any) -> None:
+    assert doctor._tool_text({"content": content}) == ""
+
+
+def test_tool_text_joins_only_mapping_entries() -> None:
+    assert doctor._tool_text({"content": [{"text": "first"}, None, {"text": "second"}]}) == (
+        "first second"
+    )
+
+
 # --- _entry_at config-error refusal (#2452) ---------------------------------- #
 
 
@@ -1531,3 +1638,21 @@ def test_an_entry_in_a_well_formed_servers_container_is_returned(tmp_path: Path)
     settings.write_text(json.dumps({"mcpServers": {SERVER_NAME: entry}}), encoding="utf-8")
 
     assert doctor._entry_at(settings, "claude-code", "project", tmp_path) == entry
+
+
+def test_registration_database_arms() -> None:
+    """_registration_database returns --db path or None for empty/missing args (#2484)."""
+    from continuum.mcp.doctor import _registration_database
+
+    assert _registration_database({}, "claude-code") is None
+    assert (
+        _registration_database({"command": "continuum-mcp", "args": ["--db"]}, "claude-code")
+        is None
+    )
+    assert (
+        _registration_database(
+            {"command": "continuum-mcp", "args": ["--db", "/tmp/c.db"]},
+            "claude-code",
+        )
+        == "/tmp/c.db"
+    )
