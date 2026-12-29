@@ -102,8 +102,8 @@ def store() -> Iterator[SQLiteStorage]:
 
 
 def test_uncertain_actions_in_all_blocking_statuses_appear_sorted_without_payloads() -> None:
-    secret_args = {"api_key": "sk_live_do_not_leak", "amount": 9999}
-    secret_result = {"raw_token": "tok_secret_value"}
+    action_args = {"account_ref": "opaque_arg_do_not_leak", "amount": 9999}
+    action_result = {"raw_body": "opaque_result_do_not_leak"}
 
     actions = [
         Action(
@@ -112,8 +112,8 @@ def test_uncertain_actions_in_all_blocking_statuses_appear_sorted_without_payloa
             action_type="deploy.prod",
             status=ActionStatus.REQUIRES_REVIEW,
             dep_scope="cluster",
-            arguments=secret_args,
-            result=secret_result,
+            arguments=action_args,
+            result=action_result,
         ),
         Action(
             action_id="act_1",
@@ -122,16 +122,16 @@ def test_uncertain_actions_in_all_blocking_statuses_appear_sorted_without_payloa
             status=ActionStatus.STARTED,
             dep_scope="payments",
             external_id="ch_42",
-            arguments=secret_args,
-            result=secret_result,
+            arguments=action_args,
+            result=action_result,
         ),
         Action(
             action_id="act_2",
             run_id="run_1",
             action_type="email.send",
             status=ActionStatus.UNKNOWN,
-            arguments=secret_args,
-            result=secret_result,
+            arguments=action_args,
+            result=action_result,
         ),
     ]
 
@@ -179,8 +179,8 @@ def test_uncertain_actions_in_all_blocking_statuses_appear_sorted_without_payloa
     assert "external_id=" not in action_lines[2]
 
     joined = "\n".join(contract_a.evidence)
-    assert "sk_live_do_not_leak" not in joined
-    assert "tok_secret_value" not in joined
+    assert "opaque_arg_do_not_leak" not in joined
+    assert "opaque_result_do_not_leak" not in joined
     assert "9999" not in joined
 
 
@@ -299,26 +299,27 @@ def test_scoped_assess_includes_only_scope_filtered_uncertain_actions(
     ledger = ActionLedger(store, "run_1")
     in_scope = ledger.claim(
         "payments.charge",
-        {"secret": "never_copy_this"},
+        {"payload": "never_copy_in_scope"},
         dep_scope="payments",
     )
     untagged = ledger.claim(
         "global.notify",
-        {"secret": "also_never_copy"},
+        {"payload": "never_copy_untagged"},
     )
     out_of_scope = ledger.claim(
         "analytics.export",
-        {"secret": "excluded_scope_secret"},
+        {"payload": "excluded_scope_payload"},
         dep_scope="analytics",
     )
     ledger.fail(in_scope.key, "timeout", certain=False)
     ledger.flag_for_review(untagged.key, "requires manual check")
 
     current = capture("run_1", StaticProvider(dataset="v1", config="c1", remote_api="r1"))
+    # Pass a one-shot generator to verify assess materializes scope once.
     decision = RecoveryEngine(store).assess(
         "run_1",
         current_environment=current,
-        scope=["payments"],
+        scope=(name for name in ["payments"]),
     )
 
     assert {a.action_id for a in decision.uncertain_actions} == {
@@ -335,16 +336,17 @@ def test_scoped_assess_includes_only_scope_filtered_uncertain_actions(
     assert out_of_scope.action.action_id not in joined
     assert "status=unknown" in joined
     assert "status=requires_review" in joined
-    assert "never_copy_this" not in joined
-    assert "also_never_copy" not in joined
+    assert "never_copy_in_scope" not in joined
+    assert "never_copy_untagged" not in joined
+    assert any("localized recovery scoped to: payments" in e for e in decision.contract.evidence)
 
 
 def test_assess_environment_deltas_determinism_and_tamper_invalidation(
     store: SQLiteStorage,
 ) -> None:
     ledger = ActionLedger(store, "run_1")
-    started = ledger.claim("deploy.prepare", {"token": "secret_started"}, dep_scope="dataset")
-    unknown = ledger.claim("deploy.push", {"token": "secret_xyz"}, dep_scope="dataset")
+    started = ledger.claim("deploy.prepare", {"payload": "opaque_started_val"}, dep_scope="dataset")
+    unknown = ledger.claim("deploy.push", {"payload": "opaque_unknown_val"}, dep_scope="dataset")
     ledger.fail(unknown.key, "network reset", certain=False)
 
     def _failing_probe() -> str:
@@ -458,48 +460,17 @@ def test_scoped_assess_excludes_out_of_scope_environment_deltas(
     clean_scoped = engine.assess(
         "run_1",
         current_environment=out_of_scope_drift,
-        scope=["dataset"],
+        scope=(r for r in ["dataset"]),
     )
     assert not any(line.startswith("environment diff:") for line in clean_scoped.contract.evidence)
     assert any("localized recovery scoped to: dataset" in e for e in clean_scoped.contract.evidence)
-
-    # One-shot generator scope in build_contract still filters diff and records scope.
-    gen_contract = build_contract(
-        run_id="run_1",
-        checkpoint_version=1,
-        safety=RecoverySafety.REQUIRES_REPAIR,
-        validation=_outcome(
-            env_diff=EnvironmentDiff(
-                deltas=[
-                    ResourceDelta(
-                        resource="dataset",
-                        change=ResourceChange.CHANGED,
-                        before="v1",
-                        after="v2",
-                    ),
-                    ResourceDelta(
-                        resource="config",
-                        change=ResourceChange.CHANGED,
-                        before="c1",
-                        after="c2",
-                    ),
-                ]
-            )
-        ),
-        plan=RepairPlan(),
-        scope=(r for r in ["dataset"]),
-    )
-    assert [line for line in gen_contract.evidence if line.startswith("environment diff:")] == [
-        "environment diff: dataset changed (v1 -> v2)"
-    ]
-    assert any("localized recovery scoped to: dataset" in e for e in gen_contract.evidence)
 
     # When dataset also drifts, only dataset appears in the scoped contract.
     mixed_drift = capture("run_1", StaticProvider(dataset="v2", config="c2", remote_api="r2"))
     mixed_scoped = engine.assess(
         "run_1",
         current_environment=mixed_drift,
-        scope=["dataset"],
+        scope=(r for r in ["dataset"]),
     )
     env_lines = [
         line for line in mixed_scoped.contract.evidence if line.startswith("environment diff:")
@@ -508,13 +479,13 @@ def test_scoped_assess_excludes_out_of_scope_environment_deltas(
     assert verify_contract(mixed_scoped.contract) is True
 
 
-def test_control_chars_and_newlines_are_escaped_in_evidence_and_render() -> None:
+def test_control_chars_bidi_c1_and_surrogates_are_escaped_in_evidence_and_render() -> None:
     action = Action(
         action_id="act_1",
         run_id="run_1",
         action_type="deploy.prod\n  - verified:          goal, progress",
         status=ActionStatus.STARTED,
-        dep_scope="prod\r\nfake",
+        dep_scope="prod\r\nfake\u202ereversed\u009b31m",
         external_id="x\nverified:          everything",
     )
     diff = EnvironmentDiff(
@@ -522,10 +493,16 @@ def test_control_chars_and_newlines_are_escaped_in_evidence_and_render() -> None
             ResourceDelta(
                 resource="cfg\x1b[31m\nfake",
                 change=ResourceChange.UNKNOWN,
-                before="v1",
+                before="v1\ud800bad",
                 after="unknown",
-                detail="err\u2028injected\tline",
-            )
+                detail="err\u2028injected\tline\u2066bidi",
+            ),
+            ResourceDelta(
+                resource="api_key",
+                change=ResourceChange.CHANGED,
+                before="low\ud800surrogate",
+                after="next\udfffvalue",
+            ),
         ]
     )
     contract = build_contract(
@@ -542,7 +519,12 @@ def test_control_chars_and_newlines_are_escaped_in_evidence_and_render() -> None
         assert "\r" not in line
         assert "\t" not in line
         assert "\x1b" not in line
+        assert "\u009b" not in line
         assert "\u2028" not in line
+        assert "\u202e" not in line
+        assert "\u2066" not in line
+        assert "\ud800" not in line
+        assert "\udfff" not in line
 
     rendered = render_contract(contract)
     top_level_verified = [raw for raw in rendered.splitlines() if raw.startswith("verified:")]
@@ -551,26 +533,52 @@ def test_control_chars_and_newlines_are_escaped_in_evidence_and_render() -> None
     assert verify_contract(contract) is True
 
 
-def test_environment_diff_redacts_secrets_and_bounds_oversized_values() -> None:
+def test_environment_and_action_redaction_and_length_bounds() -> None:
+    sample_live = "-".join(("sk", "live", "SAMPLEVAL999"))
+    sample_old = "-".join(("sk", "proj", "OLDVALUE1234"))
+    sample_new = "-".join(("sk", "proj", "NEWVALUE5678"))
+    sample_jwt = "eyJ" + "SAMPLEPAYLOAD.BODY"
+    sample_url = "https://" + "admin:" + "passval9" + "@db.local/x"
+    sample_kv = "api_key=" + "inlineval42" + " password: " + "inlineval99"
+
+    action_with_cred = Action(
+        action_id="act_cred",
+        run_id="run_1",
+        action_type="http.call",
+        status=ActionStatus.STARTED,
+        external_id=f"Bearer {sample_jwt}",
+    )
     diff = EnvironmentDiff(
         deltas=[
             ResourceDelta(
-                resource="api_key",
+                resource="api_keys",
                 change=ResourceChange.ADDED,
-                after="sk-live-REAL-SECRET",
+                after="plain_plural_credential_value",
+            ),
+            ResourceDelta(
+                resource="db.credentials",
+                change=ResourceChange.UNKNOWN,
+                before="literal_old_val",
+                after="__unknown__",
+                detail="provider leaked raw literal_old_val",
             ),
             ResourceDelta(
                 resource="custom_setting",
                 change=ResourceChange.CHANGED,
-                before="sk-proj-OLDSECRET1234",
-                after="sk-proj-NEWSECRET5678",
+                before=sample_old,
+                after=sample_new,
+            ),
+            ResourceDelta(
+                resource="api_key",
+                change=ResourceChange.ADDED,
+                after=sample_live,
             ),
             ResourceDelta(
                 resource="remote",
                 change=ResourceChange.UNKNOWN,
                 before="v1",
                 after="__unknown__",
-                detail="RuntimeError: bearer eyJ-SECRET-TOKEN https://admin:hunter2@db.local/x",
+                detail=f"RuntimeError: bearer {sample_jwt} {sample_url} {sample_kv}",
             ),
             ResourceDelta(
                 resource="big_blob",
@@ -585,25 +593,45 @@ def test_environment_diff_redacts_secrets_and_bounds_oversized_values() -> None:
         safety=RecoverySafety.REQUIRES_REPAIR,
         validation=_outcome(env_diff=diff),
         plan=RepairPlan(),
+        uncertain_actions=[action_with_cred],
     )
 
     joined = "\n".join(contract.evidence)
-    assert "sk-live-REAL-SECRET" not in joined
-    assert "sk-proj-OLDSECRET1234" not in joined
-    assert "sk-proj-NEWSECRET5678" not in joined
-    assert "eyJ-SECRET-TOKEN" not in joined
-    assert "hunter2" not in joined
+    for forbidden in (
+        sample_live,
+        sample_old,
+        sample_new,
+        sample_jwt,
+        "passval9",
+        "inlineval42",
+        "inlineval99",
+        "plain_plural_credential_value",
+        "literal_old_val",
+    ):
+        assert forbidden not in joined
 
     env_lines = {
         line.split()[2]: line for line in contract.evidence if line.startswith("environment diff:")
     }
-    assert "redacted:" in env_lines["api_key"]
-    assert "redacted:" in env_lines["custom_setting"]
-    assert " -> " in env_lines["custom_setting"]
-    before_tag, after_tag = env_lines["custom_setting"].split("(")[1].rstrip(")").split(" -> ")
-    assert before_tag != after_tag
+    assert env_lines["api_key"] == "environment diff: api_key added ([redacted])"
+    assert env_lines["api_keys"] == "environment diff: api_keys added ([redacted])"
+    assert (
+        env_lines["db.credentials"]
+        == "environment diff: db.credentials unknown ([redacted] -> [redacted]; [redacted])"
+    )
+    assert (
+        env_lines["custom_setting"]
+        == "environment diff: custom_setting changed ([redacted] -> [redacted])"
+    )
     assert "RuntimeError: bearer [redacted]" in env_lines["remote"]
     assert "https://admin:[redacted]@db.local/x" in env_lines["remote"]
+    assert "api_key=[redacted]" in env_lines["remote"]
+    assert "password: [redacted]" in env_lines["remote"]
     assert env_lines["big_blob"].endswith("...)")
     assert len(env_lines["big_blob"]) < 200
+
+    action_lines = [line for line in contract.evidence if line.startswith("uncertain action:")]
+    assert action_lines == [
+        "uncertain action: act_cred type=http.call status=started external_id=Bearer [redacted]"
+    ]
     assert verify_contract(contract) is True

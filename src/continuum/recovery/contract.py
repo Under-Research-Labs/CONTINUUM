@@ -18,7 +18,6 @@ enforcement would gate nothing.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -532,59 +531,214 @@ def _validation_evidence(report: StateValidationResult) -> list[str]:
 
 _MAX_EVIDENCE_VALUE_LEN = 128
 _MAX_EVIDENCE_DETAIL_LEN = 200
-_SECRET_RESOURCE_RE = re.compile(
-    r"(?:^|[._:/-])"
-    r"(api[_-]?key|secret|token|password|passwd|credential|private[_-]?key|auth[_-]?key)"
-    r"(?:$|[._:/-])",
-    re.IGNORECASE,
+_SECRET_SINGLE_WORDS: frozenset[str] = frozenset(
+    {
+        "apikey",
+        "apikeys",
+        "credential",
+        "credentials",
+        "passwd",
+        "password",
+        "passwords",
+        "secret",
+        "secrets",
+        "token",
+        "tokens",
+    }
 )
-_INLINE_SECRET_RE = re.compile(
-    r"(?i)(?P<bearer>\bbearer\s+)\S+"
-    r"|(?P<url_auth>://[^/\s:@]+:)[^/\s@]+(?P<url_at>@)"
-    r"|\b(?:sk|pk)_(?:live|test)_[A-Za-z0-9_\-]{6,}\b"
-    r"|\bsk-[A-Za-z0-9_\-]{10,}\b"
-    r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{10,}\b"
-    r"|\bgithub_pat_[A-Za-z0-9_]{10,}\b"
-    r"|\bAKIA[0-9A-Z]{16}\b"
-    r"|\beyJ[A-Za-z0-9_\-]{6,}(?:\.[A-Za-z0-9_\-]+)*\b"
+_SECRET_WORD_PAIRS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("api", "key"),
+        ("api", "keys"),
+        ("auth", "key"),
+        ("auth", "keys"),
+        ("private", "key"),
+        ("private", "keys"),
+    }
 )
+_BIDI_CONTROLS: frozenset[int] = frozenset(
+    {
+        0x061C,
+        0x200E,
+        0x200F,
+        0x202A,
+        0x202B,
+        0x202C,
+        0x202D,
+        0x202E,
+        0x2066,
+        0x2067,
+        0x2068,
+        0x2069,
+    }
+)
+_EDGE_WRAP_CHARS = "\"'()[]{}<>,;"
+_SECRET_PREFIXES = (
+    ("sk_live_", 14),
+    ("sk_test_", 14),
+    ("pk_live_", 14),
+    ("pk_test_", 14),
+    ("sk-", 13),
+    ("ghp_", 14),
+    ("gho_", 14),
+    ("ghu_", 14),
+    ("ghs_", 14),
+    ("ghr_", 14),
+    ("github_pat_", 21),
+)
+
+
+def _name_words(name: str) -> list[str]:
+    """Split an identifier into lowercase ASCII alphanumeric words in O(n) time."""
+    words: list[str] = []
+    current: list[str] = []
+    for ch in name.lower():
+        if ch.isascii() and ch.isalnum():
+            current.append(ch)
+        elif current:
+            words.append("".join(current))
+            current = []
+    if current:
+        words.append("".join(current))
+    return words
+
+
+def _is_secret_name(name: str) -> bool:
+    """Whether a resource or key name refers to a credential (singular or plural)."""
+    words = _name_words(name)
+    if any(word in _SECRET_SINGLE_WORDS for word in words):
+        return True
+    return any((words[i], words[i + 1]) in _SECRET_WORD_PAIRS for i in range(len(words) - 1))
+
+
+def _is_base64url_or_dot(text: str) -> bool:
+    return all(ch.isascii() and (ch.isalnum() or ch in "_-.") for ch in text)
+
+
+def _is_secret_token(raw: str) -> bool:
+    """Whether a single non-whitespace token matches a recognizable credential format."""
+    if not raw:
+        return False
+    lower = raw.lower()
+    for prefix, min_len in _SECRET_PREFIXES:
+        if lower.startswith(prefix) and len(raw) >= min_len:
+            return True
+    if raw.startswith("AKIA") and len(raw) == 20 and raw.isascii() and raw.isalnum():
+        return True
+    return raw.startswith("eyJ") and len(raw) >= 9 and _is_base64url_or_dot(raw)
+
+
+def _scrub_url_userinfo(token: str) -> str:
+    """Redact the password portion of scheme://user:pass@host without regex backtracking."""
+    scheme_idx = token.find("://")
+    if scheme_idx < 0:
+        return token
+    auth_start = scheme_idx + 3
+    slash_idx = token.find("/", auth_start)
+    authority_end = slash_idx if slash_idx >= 0 else len(token)
+    at_idx = token.rfind("@", auth_start, authority_end)
+    if at_idx < 0:
+        return token
+    colon_idx = token.find(":", auth_start, at_idx)
+    if colon_idx < 0 or colon_idx == auth_start:
+        return token
+    return f"{token[: colon_idx + 1]}[redacted]{token[at_idx:]}"
+
+
+def _split_edge_punctuation(token: str) -> tuple[str, str, str]:
+    start = 0
+    end = len(token)
+    while start < end and token[start] in _EDGE_WRAP_CHARS:
+        start += 1
+    while end > start and token[end - 1] in _EDGE_WRAP_CHARS:
+        end -= 1
+    return token[:start], token[start:end], token[end:]
+
+
+def _scrub_single_token(token: str) -> tuple[str, bool]:
+    """Scrub one non-whitespace token and report whether the next token must be redacted."""
+    prefix, core, suffix = _split_edge_punctuation(token)
+    if not core:
+        return token, False
+
+    lower_core = core.lower()
+    if lower_core in ("bearer", "basic"):
+        return token, True
+
+    if (core.endswith(":") or core.endswith("=")) and _is_secret_name(core[:-1]):
+        return token, True
+
+    if "://" in core and "@" in core:
+        return f"{prefix}{_scrub_url_userinfo(core)}{suffix}", False
+
+    for sep in ("=", ":"):
+        sep_idx = core.find(sep)
+        if sep_idx > 0 and _is_secret_name(core[:sep_idx]):
+            return f"{prefix}{core[: sep_idx + 1]}[redacted]{suffix}", False
+
+    if _is_secret_token(core):
+        return f"{prefix}[redacted]{suffix}", False
+
+    return token, False
+
+
+def _scrub_inline_secrets(text: str) -> str:
+    """Replace recognizable inline credentials in strict O(n) time without regex."""
+    out: list[str] = []
+    redact_next = False
+    n = len(text)
+    i = 0
+    while i < n:
+        if text[i].isspace():
+            start = i
+            while i < n and text[i].isspace():
+                i += 1
+            out.append(text[start:i])
+            continue
+
+        start = i
+        while i < n and not text[i].isspace():
+            i += 1
+        token = text[start:i]
+        if redact_next:
+            prefix, _, suffix = _split_edge_punctuation(token)
+            out.append(f"{prefix}[redacted]{suffix}")
+            redact_next = False
+            continue
+
+        scrubbed, redact_next = _scrub_single_token(token)
+        out.append(scrubbed)
+    return "".join(out)
 
 
 def _escape_control_chars(text: str) -> str:
-    """Escape line breaks and control characters so an evidence line stays single-line."""
+    """Escape line breaks, C0/C1 controls, bidi controls, and lone surrogates."""
     out: list[str] = []
     for ch in text:
+        code = ord(ch)
         if ch == "\n":
             out.append("\\n")
         elif ch == "\r":
             out.append("\\r")
         elif ch == "\t":
             out.append("\\t")
-        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
-            out.append(f"\\x{ord(ch):02x}")
-        elif ch in ("\u0085", "\u2028", "\u2029"):
-            out.append(f"\\u{ord(ch):04x}")
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\x{code:02x}")
+        elif (
+            0x80 <= code <= 0x9F
+            or code in (0x2028, 0x2029)
+            or code in _BIDI_CONTROLS
+            or 0xD800 <= code <= 0xDFFF
+        ):
+            out.append(f"\\u{code:04x}")
         else:
             out.append(ch)
     return "".join(out)
 
 
-def _scrub_inline_secrets(text: str) -> str:
-    """Replace recognizable inline credentials with a deterministic placeholder."""
-
-    def _replace(match: re.Match[str]) -> str:
-        if match.group("bearer") is not None:
-            return f"{match.group('bearer')}[redacted]"
-        if match.group("url_auth") is not None:
-            return f"{match.group('url_auth')}[redacted]{match.group('url_at')}"
-        return "[redacted]"
-
-    return _INLINE_SECRET_RE.sub(_replace, text)
-
-
 def _sanitize_evidence_token(value: str, *, max_len: int = _MAX_EVIDENCE_VALUE_LEN) -> str:
-    """Keep an interpolated evidence token single-line and bounded in length."""
-    cleaned = _escape_control_chars(value)
+    """Redact recognizable credentials, keep text single-line, and bound length."""
+    cleaned = _escape_control_chars(_scrub_inline_secrets(value))
     if len(cleaned) > max_len:
         return f"{cleaned[:max_len]}..."
     return cleaned
@@ -594,19 +748,20 @@ def _format_env_value(resource: str, value: str) -> str:
     """Format an environment version or checksum safely for sealed evidence.
 
     Resource names or values matching credential patterns are replaced with a
-    short deterministic hash so drift remains visible without sealing raw
-    secrets into the contract.
+    fixed redaction marker so neither raw secrets nor offline-guessable
+    digests enter sealed contract terms.
     """
-    if _SECRET_RESOURCE_RE.search(resource) or _INLINE_SECRET_RE.search(value):
-        digest = hash_content(value.encode("utf-8"))[:12]
-        return f"redacted:{digest}"
+    _, core, _ = _split_edge_punctuation(value.strip())
+    if _is_secret_name(resource) or _is_secret_token(core):
+        return "[redacted]"
     return _sanitize_evidence_token(value, max_len=_MAX_EVIDENCE_VALUE_LEN)
 
 
-def _format_env_detail(detail: str) -> str:
+def _format_env_detail(resource: str, detail: str) -> str:
     """Sanitize and bound an environment delta detail string."""
-    scrubbed = _scrub_inline_secrets(detail)
-    return _sanitize_evidence_token(scrubbed, max_len=_MAX_EVIDENCE_DETAIL_LEN)
+    if _is_secret_name(resource):
+        return "[redacted]"
+    return _sanitize_evidence_token(detail, max_len=_MAX_EVIDENCE_DETAIL_LEN)
 
 
 def _format_uncertain_action(action: Action) -> str:
@@ -674,7 +829,7 @@ def _format_environment_delta(delta: ResourceDelta) -> str:
     elif after is not None:
         details.append(f"now {after}")
     if delta.detail:
-        details.append(_format_env_detail(delta.detail))
+        details.append(_format_env_detail(delta.resource, delta.detail))
     if details:
         return f"environment diff: {resource} {kind} ({'; '.join(details)})"
     return f"environment diff: {resource} {kind}"
