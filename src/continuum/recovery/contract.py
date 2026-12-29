@@ -18,12 +18,15 @@ enforcement would gate nothing.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
+from continuum.environment.diff import EnvironmentDiff, ResourceChange, ResourceDelta
 from continuum.models import (
     CONTRACT_VERSION,
+    Action,
     Component,
     RecoveryContract,
     RecoverySafety,
@@ -385,6 +388,7 @@ def build_contract(
     plan: RepairPlan,
     reason: str | None = None,
     evidence: list[str] | None = None,
+    uncertain_actions: Iterable[Action] = (),
     scope: Iterable[str] | None = None,
     budget: BudgetStatus | None = None,
     budget_notes: Iterable[str] = (),
@@ -398,11 +402,12 @@ def build_contract(
     ``verified`` and ``invalidated`` are sorted so two runs over equivalent
     state produce identical contracts regardless of dictionary iteration order.
 
-    ``reason`` and ``evidence`` are threaded from information the engine and
-    validator already produced; they are never invented. ``reason`` defaults to
-    the validation report's reason when the caller supplies none, and
-    ``evidence`` defaults to the validator's per-component details (the existing
-    provenance/validation evidence), so a contract is always self-explaining.
+    ``reason`` and ``evidence`` are threaded from information the engine,
+    validator, and action ledger already produced; they are never invented.
+    ``reason`` defaults to the validation report's reason when the caller
+    supplies none, and ``evidence`` includes the validator's per-component
+    details along with any uncertain actions and non-unchanged environment
+    deltas, so a contract is always self-explaining.
 
     When ``scope`` names specific dependency resources, the contract records that
     the recovery was localized to them, so an auditor can see at a glance that
@@ -457,8 +462,7 @@ def build_contract(
 
     if reason is None:
         reason = validation.report.reason
-    if evidence is None:
-        evidence = _validation_evidence(validation.report)
+    evidence = _validation_evidence(validation.report) if evidence is None else list(evidence)
     if admissibility is not None and not admissibility.admissible:
         for d in admissibility.details:
             evidence.append(
@@ -473,8 +477,15 @@ def build_contract(
             f"projection stopped at sequence {state.unprojectable_at_sequence} "
             f"({state.unprojectable_event_type}): {state.unprojectable_reason}",
         ]
-    if scope is not None:
-        named = sorted(set(scope))
+    scope_set: frozenset[str] | None = frozenset(scope) if scope is not None else None
+    uncertain_lines = _uncertain_action_evidence(uncertain_actions)
+    if uncertain_lines:
+        evidence = [*evidence, *uncertain_lines]
+    env_diff_lines = _environment_diff_evidence(validation.environment_diff, scope=scope_set)
+    if env_diff_lines:
+        evidence = [*evidence, *env_diff_lines]
+    if scope_set is not None:
+        named = sorted(scope_set)
         if named:
             evidence = [
                 *evidence,
@@ -517,6 +528,179 @@ def _validation_evidence(report: StateValidationResult) -> list[str]:
     nothing here is fabricated. Sorted so the contract stays deterministic.
     """
     return sorted(f"{_namespaced(e)}: {e.detail}" for e in report.statuses if e.detail)
+
+
+_MAX_EVIDENCE_VALUE_LEN = 128
+_MAX_EVIDENCE_DETAIL_LEN = 200
+_SECRET_RESOURCE_RE = re.compile(
+    r"(?:^|[._:/-])"
+    r"(api[_-]?key|secret|token|password|passwd|credential|private[_-]?key|auth[_-]?key)"
+    r"(?:$|[._:/-])",
+    re.IGNORECASE,
+)
+_INLINE_SECRET_RE = re.compile(
+    r"(?i)(?P<bearer>\bbearer\s+)\S+"
+    r"|(?P<url_auth>://[^/\s:@]+:)[^/\s@]+(?P<url_at>@)"
+    r"|\b(?:sk|pk)_(?:live|test)_[A-Za-z0-9_\-]{6,}\b"
+    r"|\bsk-[A-Za-z0-9_\-]{10,}\b"
+    r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{10,}\b"
+    r"|\bgithub_pat_[A-Za-z0-9_]{10,}\b"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+    r"|\beyJ[A-Za-z0-9_\-]{6,}(?:\.[A-Za-z0-9_\-]+)*\b"
+)
+
+
+def _escape_control_chars(text: str) -> str:
+    """Escape line breaks and control characters so an evidence line stays single-line."""
+    out: list[str] = []
+    for ch in text:
+        if ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\x{ord(ch):02x}")
+        elif ch in ("\u0085", "\u2028", "\u2029"):
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _scrub_inline_secrets(text: str) -> str:
+    """Replace recognizable inline credentials with a deterministic placeholder."""
+
+    def _replace(match: re.Match[str]) -> str:
+        if match.group("bearer") is not None:
+            return f"{match.group('bearer')}[redacted]"
+        if match.group("url_auth") is not None:
+            return f"{match.group('url_auth')}[redacted]{match.group('url_at')}"
+        return "[redacted]"
+
+    return _INLINE_SECRET_RE.sub(_replace, text)
+
+
+def _sanitize_evidence_token(value: str, *, max_len: int = _MAX_EVIDENCE_VALUE_LEN) -> str:
+    """Keep an interpolated evidence token single-line and bounded in length."""
+    cleaned = _escape_control_chars(value)
+    if len(cleaned) > max_len:
+        return f"{cleaned[:max_len]}..."
+    return cleaned
+
+
+def _format_env_value(resource: str, value: str) -> str:
+    """Format an environment version or checksum safely for sealed evidence.
+
+    Resource names or values matching credential patterns are replaced with a
+    short deterministic hash so drift remains visible without sealing raw
+    secrets into the contract.
+    """
+    if _SECRET_RESOURCE_RE.search(resource) or _INLINE_SECRET_RE.search(value):
+        digest = hash_content(value.encode("utf-8"))[:12]
+        return f"redacted:{digest}"
+    return _sanitize_evidence_token(value, max_len=_MAX_EVIDENCE_VALUE_LEN)
+
+
+def _format_env_detail(detail: str) -> str:
+    """Sanitize and bound an environment delta detail string."""
+    scrubbed = _scrub_inline_secrets(detail)
+    return _sanitize_evidence_token(scrubbed, max_len=_MAX_EVIDENCE_DETAIL_LEN)
+
+
+def _format_uncertain_action(action: Action) -> str:
+    """Format one uncertain action for contract evidence without raw payloads.
+
+    Raw ``arguments`` and ``result`` payloads are deliberately excluded so
+    secrets and large objects never enter sealed contract terms (issue #2678).
+    """
+    parts = [
+        f"uncertain action: {_sanitize_evidence_token(action.action_id)}",
+        f"type={_sanitize_evidence_token(action.action_type)}",
+        f"status={action.status.value}",
+    ]
+    if action.dep_scope:
+        parts.append(f"dep_scope={_sanitize_evidence_token(action.dep_scope)}")
+    if action.external_id:
+        parts.append(f"external_id={_sanitize_evidence_token(action.external_id)}")
+    return " ".join(parts)
+
+
+def _uncertain_action_evidence(uncertain_actions: Iterable[Action]) -> list[str]:
+    """Deterministic evidence lines for uncertain side effects (issue #2678)."""
+    ordered = sorted(
+        uncertain_actions,
+        key=lambda a: (
+            a.action_id,
+            a.action_type,
+            a.status.value,
+            a.dep_scope or "",
+            a.external_id or "",
+        ),
+    )
+    return [_format_uncertain_action(action) for action in ordered]
+
+
+def _format_environment_delta(delta: ResourceDelta) -> str:
+    """Format one non-unchanged environment delta for contract evidence."""
+    resource = _sanitize_evidence_token(delta.resource)
+    kind = delta.change.value
+    before = _format_env_value(delta.resource, delta.before) if delta.before is not None else None
+    after = _format_env_value(delta.resource, delta.after) if delta.after is not None else None
+    if delta.change is ResourceChange.CHANGED:
+        if before is not None and after is not None:
+            return f"environment diff: {resource} {kind} ({before} -> {after})"
+        if before is not None:
+            return f"environment diff: {resource} {kind} (was {before})"
+        if after is not None:
+            return f"environment diff: {resource} {kind} (now {after})"
+        return f"environment diff: {resource} {kind}"
+    if delta.change is ResourceChange.REMOVED:
+        if before is not None:
+            return f"environment diff: {resource} {kind} (was {before})"
+        return f"environment diff: {resource} {kind}"
+    if delta.change is ResourceChange.ADDED:
+        if after is not None:
+            return f"environment diff: {resource} {kind} ({after})"
+        return f"environment diff: {resource} {kind}"
+
+    # ResourceChange.UNKNOWN
+    details: list[str] = []
+    if before is not None and after is not None:
+        details.append(f"{before} -> {after}")
+    elif before is not None:
+        details.append(f"was {before}")
+    elif after is not None:
+        details.append(f"now {after}")
+    if delta.detail:
+        details.append(_format_env_detail(delta.detail))
+    if details:
+        return f"environment diff: {resource} {kind} ({'; '.join(details)})"
+    return f"environment diff: {resource} {kind}"
+
+
+def _environment_diff_evidence(
+    environment_diff: EnvironmentDiff,
+    *,
+    scope: frozenset[str] | None = None,
+) -> list[str]:
+    """Deterministic evidence lines for non-unchanged environment deltas (issue #2678).
+
+    When ``scope`` is provided, only deltas for resources inside that scope are
+    included so localized recovery contracts do not cite out-of-scope drift.
+    """
+    interesting = [
+        delta
+        for delta in environment_diff.deltas
+        if delta.change is not ResourceChange.UNCHANGED
+        and (scope is None or delta.resource in scope)
+    ]
+    ordered = sorted(
+        interesting,
+        key=lambda d: (d.resource, d.change.value, d.before or "", d.after or "", d.detail),
+    )
+    return [_format_environment_delta(delta) for delta in ordered]
 
 
 def render_contract(contract: RecoveryContract) -> str:

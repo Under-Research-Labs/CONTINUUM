@@ -818,6 +818,7 @@ class RecoveryEngine:
             validation=validation,
             plan=plan,
             reason=reason,
+            uncertain_actions=uncertain,
             scope=scope,
             budget=self._budget_for(
                 run_id, scope, plan, ledger=active_ledger, dependency_budgets=active_budgets
