@@ -68,3 +68,44 @@ Phase issues use labels like `phase-1`, `phase-2`, `phase-3`, `phase-4`, `phase-
 ## Recovery walkthrough
 
 For a concrete failure from adapter error to sealed contract, run `uv run python examples/recovery_walkthrough.py` and read `docs/recovery_walkthrough.md`. The walkthrough is generated from a real run, so its output cannot drift from reality.
+
+## Run leases and holder ids
+
+One run has one writer at a time. `continuum.concurrency.lease.LeaseCoordinator`
+(`InMemoryLeaseCoordinator` for one process, `SQLiteLeaseCoordinator` across
+processes) enforces this with `acquire(run_id, holder_id, ttl)`,
+`renew(...)`, `release(run_id, holder_id)` and `holder(run_id)`. A lease is held
+until its TTL elapses; an expired lease is treated as free and may be taken
+over.
+
+**Acquisition order:** acquire the run lease for `holder_id` *before* appending
+events, writing checkpoints, or recording action/recovery ledger decisions, and
+release it after the writes are done. `ActionLedger(storage, run_id, lease=...,
+holder_id=...)` and `RecoveryLedger(backend, lock=..., holder_id=...)` also
+acquire the lease around their own mutating methods:
+
+- `ActionLedger` acquires on every mutating method and releases after the
+  append, unless the lease is already held by the same `holder_id` (reentrant),
+  in which case it leaves release to the outer caller. A competing holder gets
+  `ClaimLockError` rather than opening a parallel claim slot.
+- `RecoveryLedger` acquires around `append_decision` and releases afterwards;
+  a competing holder gets `LedgerLockError`.
+- `ActionLedger` requires an explicit `holder_id` when a `lease` is supplied —
+  passing none raises `ValueError`. `RecoveryLedger` defaults to
+  `"recovery-ledger"`, so pass a distinct `holder_id` whenever it shares a
+  coordinator with other writers.
+
+**`holder_id` guidance:** use a stable, unique identity per concurrent writer
+(for example an agent or worker id that survives retries), never a shared
+constant. Both ledger leases are reentrant for their own holder, so two
+processes given the same `holder_id` look like the same holder and silently
+disable the single-writer serialization the lease was passed to provide.
+
+**Observing a run without a lease:** `RecoveryLedger.reconcile(run_id, state)`
+checks that the ledger chain verifies and that the live state is not behind the
+highest checkpoint version any surviving decision was sealed against; it
+reports `drift` with details when either check fails. A run observed without a
+lease should be reported as drift by `reconcile` and must not be resumed until a
+lease holder validates it. See
+[Multi-agent isolation](multi_agent_isolation.md) for the ownership model and
+the remaining wiring work.
