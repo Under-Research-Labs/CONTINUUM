@@ -80,3 +80,81 @@ advisory: silence and risk inform the verdict without replacing validation,
 gate, or ledger evidence. See `src/continuum/recovery/engine.py` for how the
 signals combine, and the operator guides `docs/guides/liveness-watch.md` and
 `docs/guides/risk-policy.md` for the workflows.
+
+## RecoveryContract
+
+`continuum.models.RecoveryContract` is the machine-readable answer to "what am I
+allowed to do now, and why?" It is produced by
+`continuum.recovery.contract.build_contract` and sealed with a deterministic
+integrity digest. A contract is frozen (`model_config = Frozen`): it is never
+mutated after construction, and a returned contract is a new object.
+
+### Fields
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `run_id` | `str` | The run the contract describes. |
+| `checkpoint_version` | `int` | Checkpoint version the assessment was built from (default `0`). |
+| `contract_version` | `int` | Compatibility version whose digest rules sealed the contract (`0` for legacy payloads predating versioning; excluded from the hash payload because it selects the payload). |
+| `recovery_status` | `RecoverySafety` | Overall safety verdict (`BLOCKED`, `UNSAFE`, `REQUIRES_HUMAN`, or safe). |
+| `verified` | `list[str]` | Sorted, namespaced components that validated; on a degraded fold each name is qualified with `(through sequence N)`. |
+| `invalidated` | `list[str]` | Sorted, namespaced components that failed, with their `StateStatus`; also carries inadmissible commitment details and an explicit `projection (invalid: ...)` entry when folding stopped. |
+| `required_actions` | `list[str]` | All repair plan steps, in order, for an auditor. |
+| `next_allowed_action` | `str \| None` | The single step `permits()` allows. `None` when `recovery_status` is `BLOCKED` or `UNSAFE`, and under `REQUIRES_HUMAN` unless the first step requires human intervention. |
+| `evidence` | `list[str]` | Sorted human-readable lines explaining the decision; see [Evidence sources](#evidence-sources). |
+| `reason` | `str` | Top-level rationale, threaded from the validation report when the caller supplies none. |
+| `post_checkpoint_observations` | `list[dict[str, Any]]` | File observations made by host hooks after the latest checkpoint, disk-checked at assess time. `changed`/`missing` moves the verdict to `REPAIR_AND_RESUME`; `verified` rows are inert. Newest first, with a `truncated` marker on the last row when the cap bites. |
+| `liveness` | `dict[str, Any] \| None` | Advisory from `continuum.recovery.health`: last append age and breach count, informational only. |
+| `triggering_risks` | `list[str]` | `RISK_OBSERVED` ids that triggered the decision through `.continuum/risk-policy.json`; advisory only. |
+| `created_at` | `datetime` | UTC creation time. |
+| `integrity_hash` | `str \| None` | Digest over the contract's published terms, attached by `seal_contract`; `None` means unsealed. |
+
+`evidence` and `reason` are additive, backward-compatible fields: both default
+to empty so contracts serialized before they existed still load.
+
+### Evidence sources
+
+`build_contract` assembles `evidence` only from information the engine,
+validator, and ledger already produced; nothing is invented. Lines come from:
+
+- **Validator details** — each component's per-component detail, namespaced and
+  sorted (`_validation_evidence`).
+- **Uncertain actions** — actions whose outcome is unknown, plus their
+  identifiers and reasons (`_uncertain_action_evidence`).
+- **Non-unchanged environment deltas** — dependency differences from the
+  checkpoint, excluding unchanged entries (`_environment_diff_evidence`).
+- **Admissibility** — for an inadmissible commitment, a `blocking commitment:`
+  line naming the action, chain position, type, consumed inputs and reason;
+  matching `action:` entries also appear in `invalidated`.
+- **Projection failure** — when the log stops folding, a
+  `projection stopped at sequence N` line naming the event type and reason,
+  plus `verified` entries qualified with the last-good sequence.
+- **Scope** — when recovery is localized, `localized recovery scoped to: ...`
+  listing the named dependency resources.
+- **Budget notes** — `render_budget(budget)` records which dependency's budget
+  the recovery charges and how much remains (following the scope line so a
+  run-wide fallback is not mistaken for a named scope), plus any caller-supplied
+  `budget_notes`.
+- **Risk and liveness sections** — `triggering_risks` and `liveness` carry the
+  advisory signals separately; they inform the verdict without replacing
+  validation, gate, or ledger evidence.
+
+### Sealing and verification
+
+`seal_contract(contract)` returns a copy with `integrity_hash` set to the digest
+of the contract's published terms under `CURRENT_CONTRACT_VERSION`, and
+`contract_version` set to that version. `verify_contract(contract)` is the
+boolean wrapper over `verify_contract_detailed(contract)`, which reports which
+version accepted the digest and a diagnostic reason when it does not.
+
+Verification is backward compatible with legacy payloads:
+
+- An unsealed contract (`integrity_hash is None`) never verifies.
+- An unknown `contract_version` fails closed rather than guessing what its hash
+  covers.
+- Otherwise the declared version is tried first, then older supported versions
+  in descending order. A legacy contract that predates a covered field has a
+  hash computed without it, so the current-version digest cannot match but the
+  older digest does.
+
+To inspect a sealed contract for a run, use `continuum show-contract <run_id>`.
