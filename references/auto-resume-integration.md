@@ -82,7 +82,7 @@ Registered in `.mcp.json` (project root):
 
 - Spawns as a stdio MCP server; it opens `continuum.db` in the current working
   directory.
-- **Fourteen tools**, split read-only vs mutating:
+- **20 tools**, split read-only vs mutating:
   `continuum_record_progress`, `continuum_checkpoint`,
   `continuum_record_summary`, `continuum_intercept_action`,
   `continuum_complete_action`, `continuum_fail_action`,
@@ -247,7 +247,7 @@ coarser than desired.
 
 ### P7. Per-session token floor
 Every session pays for the system prompt (`CLAUDE.md`) plus the schemas of all
-fourteen MCP tools, regardless of how little work is done. For many short
+20 MCP tools, regardless of how little work is done. For many short
 resume checks this fixed cost dominates.
 
 ---
