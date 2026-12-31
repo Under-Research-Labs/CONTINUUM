@@ -854,7 +854,7 @@ def test_postgres_url_is_routed_to_postgres_backend(monkeypatch: pytest.MonkeyPa
         open_storage("postgresql://localhost/continuum")
 
 
-@pytest.mark.parametrize("scheme", ["postgres", "PostgreSQL"])
+@pytest.mark.parametrize("scheme", ["postgres", "postgresql"])
 def test_postgres_dispatch_preserves_url_and_offload_options(scheme: str, tmp_path: Path) -> None:
     url = f"{scheme}://localhost/CaseSensitiveDb?application_name=TestRun"
     with patch("continuum.storage.postgres.PostgresStorage", autospec=True) as backend:
