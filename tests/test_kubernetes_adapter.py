@@ -173,6 +173,23 @@ def test_run_job_captures_subprocess_failure_in_result(
     assert len(ActionLedger(adapter.storage, "run_k8s").pending()) == 1
 
 
+def test_run_job_raises_when_the_kubernetes_toolchain_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = KubernetesAdapter(_storage())
+    monkeypatch.setattr(KubernetesAdapter, "available", staticmethod(lambda: False))
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        "continuum.adapters.kubernetes.subprocess.run",
+        lambda args, **_: calls.append(args),
+    )
+
+    with pytest.raises(RuntimeError, match="kubectl or the kubernetes client is not available"):
+        adapter.run_job("run_k8s", "example/app:latest", "echo hi")
+
+    assert calls == []
+
+
 def test_run_job_gives_each_job_in_a_namespace_a_distinct_pod_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
