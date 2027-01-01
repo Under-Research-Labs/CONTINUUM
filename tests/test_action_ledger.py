@@ -2152,7 +2152,8 @@ def test_folded_cache_tail_read_failure_rebuilds_the_fold(
     outcome = ledger.claim("email.send", {"to": "a@example.com"})
     ledger.complete(outcome.key, external_id="m-1")
     assert ledger._folded_cache is not None
-    store.append_event("run_1", EventType.DECISION_CREATED, {"name": "later"})
+    second = ActionLedger(store, "run_1").claim("email.send", {"to": "b@example.com"})
+    assert second.key != outcome.key
 
     real_read = store.read_events
 
@@ -2165,6 +2166,7 @@ def test_folded_cache_tail_read_failure_rebuilds_the_fold(
     folded = ledger._replay()
     assert folded[outcome.key].status is ActionStatus.COMPLETED
     assert folded[outcome.key].external_id == "m-1"
+    assert folded[second.key].status is ActionStatus.STARTED
 
 
 def test_resolve_claim_reuses_a_foreign_completed_action(store: SQLiteStorage) -> None:
@@ -2182,6 +2184,10 @@ def test_resolve_claim_reuses_a_foreign_completed_action(store: SQLiteStorage) -
     assert resolved.foreign is not None
     assert resolved.foreign.status is ActionStatus.COMPLETED
     assert resolved.foreign.external_id == "msg-1"
+    prior = other.resolve_prior("email.send", {"to": "bob@example.com"}, scoped_to_run=False)
+    assert prior is not None
+    assert str(prior[0]) == outcome.key
+    assert prior[1].external_id == "msg-1"
 
 
 def test_identity_match_returns_none_when_two_completed_actions_match(
