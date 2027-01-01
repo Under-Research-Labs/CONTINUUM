@@ -229,13 +229,14 @@ summarised in human-readable output.
 
 | `status` | Meaning |
 | --- | --- |
-| `not_found` | No recovery ledger directory was configured or discovered for the run. |
+| `not_found` | No configured or discovered recovery ledger contains entries for the run. |
 | `ok` | Ledger chain verified, every sealed decision contract verified, and the live state is comparable and not behind the contract checkpoint watermark. |
-| `not_comparable` | Ledger chain and contracts verified, but no decision entries exist to compare against the live state (informational, not a failure). |
-| `failed` | Chain broken, an invalid contract found, drift detected (live state behind a decision's checkpoint), or the explicit `--ledger-dir` is missing or not a directory. Details are listed in `details` / `invalid_contracts`. |
+| `not_comparable` | Ledger chain and contracts verified, but no sealed decision entries exist to compare against the live state (informational, not a failure). |
+| `failed` | Chain broken, an invalid contract found, drift detected (live state behind a decision's checkpoint or no live checkpoint to compare), the ledger is unreadable or malformed, or the explicit `--ledger-dir` is missing or not a directory. Details are listed in `details` / `invalid_contracts`. |
 
 `verify` exits non-zero (`CORRUPTED`) when the event chain fails verification,
-the deep blob check fails, or `recovery_ledger.status` is `failed`. A
+the log cannot be projected, the deep blob check fails, or
+`recovery_ledger.status` is `failed`. A
 `not_comparable` ledger does not fail the command, so
 `continuum verify "$RUN" && ./resume.sh` short-circuits only on an unusable or
 corrupted run.
