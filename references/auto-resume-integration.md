@@ -84,11 +84,14 @@ Registered in `.mcp.json` (project root):
   directory.
 - **20 tools**, split read-only vs mutating:
   `continuum_record_progress`, `continuum_checkpoint`,
-  `continuum_record_summary`, `continuum_intercept_action`,
-  `continuum_complete_action`, `continuum_fail_action`,
-  `continuum_reconcile_action`, `continuum_confirm`, `continuum_complete_run`
-  (mutating), and `continuum_validate`, `continuum_resume`,
-  `continuum_list_actions` (read-only).
+  `continuum_record_summary`, `continuum_record_plan`,
+  `continuum_intercept_action`, `continuum_complete_action`,
+  `continuum_fail_action`, `continuum_reconcile_action`,
+  `continuum_compensate_action`, `continuum_confirm`,
+  `continuum_complete_run`, `continuum_fork`, `continuum_restore`,
+  `continuum_rewind`, `continuum_amend` (mutating), and
+  `continuum_validate`, `continuum_resume`, `continuum_list_actions`,
+  `continuum_assess_recovery`, `continuum_recovery_advisory` (read-only).
 - **Authorization** (`authz.py`): mutating tools are gated by an allowlist
   (`CONTINUUM_MCP_MUTATING_CLIENTS`, here `claude-code`). A caller whose
   declared `clientInfo.name` is not on the list is refused *before* any write.
