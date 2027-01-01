@@ -265,7 +265,9 @@ def test_normalize_pinning_drops_an_empty_string_value() -> None:
     assert normalize_pinning({"prompt_sha256": "abc", "model_id": ""}) == {"prompt_sha256": "abc"}
 
 
-@pytest.mark.parametrize("bad", [7, 3.5, True, ["prompt_sha256"], ("prompt_sha256",), "prompt_sha256"])
+@pytest.mark.parametrize(
+    "bad", [7, 3.5, True, ["prompt_sha256"], ("prompt_sha256",), "prompt_sha256"]
+)
 def test_normalize_pinning_rejects_every_non_mapping_shape(bad: object) -> None:
     """Only Mappings are accepted; lists, tuples, scalars and strings fail closed."""
     with pytest.raises(ValueError, match="pinning must be an object of key -> short string"):
