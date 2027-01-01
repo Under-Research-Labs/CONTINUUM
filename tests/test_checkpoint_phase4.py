@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from datetime import UTC, datetime
 
 import pytest
 
 from continuum.checkpoint import CheckpointManager, CheckpointTrigger
+from continuum.concurrency import InMemoryLeaseCoordinator
 from continuum.events import EventType
-from continuum.models import Run
+from continuum.models import RecoveryContract, RecoverySafety, Run
+from continuum.recovery import LedgerLockError, MemoryLedgerBackend, RecoveryLedger
 from continuum.storage import SQLiteStorage
 
 
@@ -165,3 +168,59 @@ def test_prune_keeps_a_compaction_anchor(store: SQLiteStorage) -> None:
 
     assert seal.checkpoint_id not in deleted
     assert seal.checkpoint_id in {c.checkpoint_id for c in mgr.history("run_1")}
+
+
+def test_recovery_checkpoint_and_ledger_lease_contention(store: SQLiteStorage) -> None:
+    run_id = "run_1"
+    coordinator = InMemoryLeaseCoordinator(clock=lambda: datetime(2026, 1, 1, tzinfo=UTC))
+    backend = MemoryLedgerBackend()
+    first = RecoveryLedger(backend, lock=coordinator, holder_id="first")
+    second = RecoveryLedger(backend, lock=coordinator, holder_id="second")
+    manager = CheckpointManager(store)
+
+    # Establish a checkpoint and a matching decision before the next recovery.
+    advance(store)
+    previous = manager.checkpoint_on_recovery(run_id)
+    first_entry = first.append_decision(
+        run_id,
+        RecoveryContract(
+            run_id=run_id,
+            checkpoint_version=previous.version,
+            recovery_status=RecoverySafety.REQUIRES_REPAIR,
+        ),
+        anchor=True,
+    )
+
+    # Hold the first writer's lease while creating the next recovery anchor.
+    advance(store)
+    assert coordinator.acquire(run_id, "first")
+    try:
+        checkpoint = manager.checkpoint_on_recovery(run_id)
+        assert checkpoint.version > previous.version
+        contract = RecoveryContract(
+            run_id=run_id,
+            checkpoint_version=checkpoint.version,
+            recovery_status=RecoverySafety.REQUIRES_REPAIR,
+        )
+        with pytest.raises(LedgerLockError, match=r"could not acquire ledger lock for run 'run_1'"):
+            second.append_decision(run_id, contract, anchor=True)
+        assert coordinator.holder(run_id) == "first"
+        assert first.entries(run_id) == second.entries(run_id) == [first_entry]
+        assert first.verify(run_id) == (True, 1)
+        assert manager.last_recovery_anchor(run_id) == checkpoint
+    finally:
+        coordinator.release(run_id, "first")
+
+    assert coordinator.is_available(run_id)
+    second_entry = second.append_decision(run_id, contract, anchor=True)
+    assert coordinator.is_available(run_id)
+    assert first.entries(run_id) == second.entries(run_id) == [first_entry, second_entry]
+    assert second_entry.sequence == first_entry.sequence + 1
+    assert second_entry.prev_hash == first_entry.content_hash
+    assert second.verify(run_id) == (True, 2)
+
+    # The accepted decision corresponds to the persisted recovery anchor.
+    assert second_entry.anchor is True
+    assert second_entry.contract is not None
+    assert second_entry.contract.checkpoint_version == checkpoint.version
+    assert second.reconcile(run_id, manager.restore(run_id).state).drift is False
