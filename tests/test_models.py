@@ -24,8 +24,10 @@ from continuum.models import (
     Decision,
     DecisionPayload,
     Evidence,
+    EvidencePayload,
     ExternalDependency,
     Finding,
+    FindingPayload,
     Goal,
     ModelSpecificState,
     ModelState,
@@ -382,6 +384,14 @@ def test_caused_by_model_validators() -> None:
 
     with pytest.raises(ValueError, match="caused_by entries must be 1-128 chars"):
         ActionRecordPayload._validate_caused_by(["c" * 129])
+
+
+@pytest.mark.parametrize("payload_cls", [EvidencePayload, FindingPayload])
+def test_payload_caused_by_rejects_non_string_entry(
+    payload_cls: type[EvidencePayload] | type[FindingPayload],
+) -> None:
+    with pytest.raises(ValueError, match=r"^caused_by entries must be strings$"):
+        payload_cls._validate_caused_by(["event_1", 123])  # type: ignore[list-item]
 
 
 def test_validate_caused_by_helper() -> None:
