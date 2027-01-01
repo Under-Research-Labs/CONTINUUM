@@ -181,10 +181,10 @@ This walkthrough drives recovery directly. On a real multi-writer run, acquire t
 run lease for a stable, unique `holder_id` before appending events, writing
 checkpoints, or recording ledger decisions, and release it afterwards. Sharing
 one `holder_id` across concurrent writers makes the reentrant `ActionLedger`
-look like the same holder. If a run is observed without a lease,
-`RecoveryLedger.reconcile` reports drift and the run must not be resumed until a
-lease holder validates it. See [Run leases and holder ids](CONTRIBUTING_ONBOARDING.md#run-leases-and-holder-ids)
-and [Multi-agent isolation](multi_agent_isolation.md).
+look like the same holder. Keep lease ownership in one layer when using
+`RecoveryLedger` with `InMemoryLeaseCoordinator`, as described in
+[Run leases and holder ids](CONTRIBUTING_ONBOARDING.md#run-leases-and-holder-ids).
+See [Multi-agent isolation](multi_agent_isolation.md) for the ownership model.
 
 ## Reproduce
 
