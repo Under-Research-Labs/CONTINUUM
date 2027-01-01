@@ -32,10 +32,14 @@ CI installs `[dev,otel]`, and a dev-only install has no
 wholesale via `pytest.importorskip`.
 
 - Recommended: install the [pre-commit hooks](../CONTRIBUTING.md#pre-commit-hooks-optional-but-recommended) before committing.
-- Run all tests: `uv run pytest` or `pytest -q`. Expect `~4,100 passed, ~0 skipped`
-  on main at this writing (`~6495` collected).
+- Run all tests: `uv run pytest` or `pytest -q`. Check `README.md` and `CHANGELOG.md`
+  for the current suite figures rather than assuming a fixed pass count; on main
+  at this writing, `pytest --collect-only -q` collects `~6495` tests, and the
+  passing total tracks that collected count minus environmental skips.
   <!-- generated via: pytest --collect-only -q; pytest -q -->
-  Skips are environmental (Postgres without `CONTINUUM_TEST_POSTGRES_DSN`, adapter tests without `langgraph` or `openai-agents`).
+  Skips are environmental (Postgres without `CONTINUUM_TEST_POSTGRES_DSN`, optional
+  adapters without `langgraph` or `openai-agents`, and OTel span-processor tests
+  without the `otel` extra).
 - Run the full suite in parallel (the fast path, and the command CI runs):
   `uv run pytest -n auto --tb=short -q` or `pytest -n auto --tb=short -q`.
   `-n auto` spreads tests over one worker per CPU core, so output order varies
