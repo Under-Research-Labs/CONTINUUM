@@ -479,3 +479,59 @@ def test_importing_evidence_and_reconcilers_does_not_import_optional_drivers() -
         [sys.executable, "-c", code], capture_output=True, text=True
     )
     assert res.returncode == 0, res.stderr
+
+
+_HTTP = {"type": "http_status", "url": "https://example.org/status"}
+_SQL = {"type": "sql_query", "dsn": ":memory:", "query": "SELECT 1"}
+
+
+@pytest.mark.parametrize(
+    ("spec", "error"),
+    [
+        (
+            {**_HTTP, "expected_status": []},
+            "'expected_status' must be an int or non-empty list of HTTP status codes",
+        ),
+        ({**_HTTP, "absent_status": [600]}, "'absent_status' contains invalid status code 600"),
+        ({**_HTTP, "url": "  "}, "'url' must be a non-empty string"),
+        ({**_HTTP, "headers": {"Accept": 1}}, "'headers' must be a string-to-string object"),
+        ({**_SQL, "params": [], "param_keys": []}, "cannot specify both 'params' and 'param_keys'"),
+        ({**_SQL, "params": 1}, "'params' must be a list or object"),
+        ({**_SQL, "param_keys": [""]}, "'param_keys' must be a list or mapping of strings"),
+        (
+            {"type": "s3_head", "bucket": "b", "key": "k", "endpoint": "file:///tmp"},
+            "'endpoint' must be an http(s) URL",
+        ),
+    ],
+)
+def test_registry_reports_invalid_probe_field(
+    tmp_path: Path, spec: dict[str, Any], error: str
+) -> None:
+    path = _write_registry(tmp_path, {"act": spec})
+    with pytest.raises(ReconcilerConfigError) as exc:
+        load_reconcilers(path)
+    assert str(exc.value) == f"{path.resolve()}: probe 'act' {error}"
+
+
+def test_registry_preserves_string_headers(tmp_path: Path) -> None:
+    headers = {"Accept": "application/json"}
+    path = _write_registry(tmp_path, {"act": {**_HTTP, "headers": headers}})
+    assert load_reconcilers(path)["act"]["headers"] == headers
+
+
+def test_non_verdict_json_is_unknown() -> None:
+    from continuum.reconcilers import _parse_verdict
+
+    assert _parse_verdict("[true]") == "unknown"
+
+
+def test_key_lookup_rejects_an_action_from_another_run(tmp_path: Path) -> None:
+    from continuum.reconcilers import _key_for
+
+    with SQLiteStorage(str(tmp_path / "ledger.db")) as store:
+        for run_id in ("source", "other"):
+            store.create_run_started(Run(run_id=run_id, goal="check key lookup"))
+        action = ActionLedger(store, "source").claim("act", {}, key="act:1").action
+        with pytest.raises(LookupError) as exc:
+            _key_for(store, "other", action)
+        assert str(exc.value) == f"action {action.action_id} vanished from run other mid-reconcile"
