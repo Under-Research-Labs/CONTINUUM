@@ -402,11 +402,11 @@ def test_approve_fork_tolerates_failed_attempt_lesson_append(
     real_append = SQLiteStorage.append_event
     attempted: list[str] = []
 
-    def fail_lesson_append(self, run_id, type, payload=None, **kwargs):
-        if type == EventType.ATTEMPT_LESSON:
+    def fail_lesson_append(self, run_id, event_type, payload=None, **kwargs):
+        if event_type == EventType.ATTEMPT_LESSON:
             attempted.append(run_id)
             raise RuntimeError("simulated lesson append failure")
-        return real_append(self, run_id, type, payload, **kwargs)
+        return real_append(self, run_id, event_type, payload, **kwargs)
 
     monkeypatch.setattr(SQLiteStorage, "append_event", fail_lesson_append)
 
