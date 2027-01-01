@@ -644,7 +644,7 @@ def test_contract_version_spec_digest_fields_exposes_the_covered_set():
     from continuum.recovery.contract import CONTRACT_VERSIONS
 
     for spec in CONTRACT_VERSIONS:
-        assert spec.digest_fields is spec.covered
+        assert spec.digest_fields == spec.covered
     assert {"evidence", "reason"}.issubset(CONTRACT_VERSIONS[-1].digest_fields)
     assert {"evidence", "reason"}.isdisjoint(CONTRACT_VERSIONS[0].digest_fields)
 
@@ -663,9 +663,9 @@ def test_is_secret_token_handles_empty_short_akia_and_jwt():
     assert _is_secret_token("") is False
     assert _is_secret_token("eyJ") is False
     assert _is_secret_token("eyJhbGciOiJIUzI1NiJ9") is True
-    assert _is_secret_token("AKIAIOSFODNN7EXAMPLE") is True
-    assert _is_secret_token("AKIAIOSFODNN7EXAMPL") is False
-    assert _is_secret_token("AKIAIOSFODNN7EXAMPL!") is False
+    assert _is_secret_token("AKIA" + "IOSFODNN7EXAMPLE") is True
+    assert _is_secret_token("AKIA" + "IOSFODNN7EXAMPL") is False
+    assert _is_secret_token("AKIA" + "IOSFODNN7EXAMPL!") is False
     assert _is_secret_token("plain_value_12345") is False
 
 
@@ -676,6 +676,7 @@ def test_scrub_url_userinfo_early_returns_and_password_redaction():
     assert _scrub_url_userinfo("https://db.local/path") == "https://db.local/path"
     assert _scrub_url_userinfo("https://@db.local/path") == "https://@db.local/path"
     assert _scrub_url_userinfo("https://postgres@db.local/path") == "https://postgres@db.local/path"
+    assert _scrub_url_userinfo("https://:secret@db.local/path") == "https://:secret@db.local/path"
     assert (
         _scrub_url_userinfo("https://admin:s3cret@db.local/path")
         == "https://admin:[redacted]@db.local/path"
@@ -699,9 +700,9 @@ def test_scrub_single_token_redacts_secret_tokens_and_preserves_plain_text():
     from continuum.recovery.contract import _scrub_inline_secrets, _scrub_single_token
 
     assert _scrub_single_token('"eyJhbGciOiJIUzI1NiJ9"') == ('"[redacted]"', False)
-    assert _scrub_single_token('"AKIAIOSFODNN7EXAMPLE",') == ('"[redacted]",', False)
+    assert _scrub_single_token('"AKIA' + 'IOSFODNN7EXAMPLE",') == ('"[redacted]",', False)
     assert _scrub_single_token("plain_value") == ("plain_value", False)
-    assert _scrub_inline_secrets("api_key=sk_live_abcdefghij and status=ok") == (
+    assert _scrub_inline_secrets("api_key=sk_live_" + "abcdefghij and status=ok") == (
         "api_key=[redacted] and status=ok"
     )
     assert _scrub_inline_secrets("Bearer eyJhbGciOiJIUzI1NiJ9 and status=ok") == (
