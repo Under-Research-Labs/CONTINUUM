@@ -8,6 +8,11 @@
 - [Concepts](https://continuum-nu-six.vercel.app/concepts/README.md)
 - [API](https://continuum-nu-six.vercel.app/api/README.md)
 - [CLI](https://continuum-nu-six.vercel.app/api/cli.md)
+- [Recovery API contract](https://continuum-nu-six.vercel.app/api/recovery.md)
+- [Recovery walkthrough](https://continuum-nu-six.vercel.app/recovery_walkthrough.md)
+- [Multi-agent isolation](https://continuum-nu-six.vercel.app/multi_agent_isolation.md)
+- [MCP testing](https://continuum-nu-six.vercel.app/TESTING_MCP.md)
+- [Contributor onboarding](https://continuum-nu-six.vercel.app/CONTRIBUTING_ONBOARDING.md)
 - [Glossary](https://continuum-nu-six.vercel.app/GLOSSARY.md)
 
 ## MCP
