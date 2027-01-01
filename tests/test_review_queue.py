@@ -379,6 +379,42 @@ def test_approve_retries_on_concurrent_write_conflict(
     assert calls == 2
 
 
+def test_revoke_retries_on_concurrent_write_conflict(
+    queue: ReviewQueue, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from continuum.storage import ConcurrentWriteError
+
+    item = queue.enqueue("run_1", "read_query")
+
+    original_append = queue.storage.append_event
+    expected_sequences: list[object] = []
+
+    def flaky_append(*args: object, **kwargs: object) -> object:
+        expected_sequences.append(kwargs["expected_sequence"])
+        if len(expected_sequences) == 1:
+            # Advance sequence behind the scenes
+            original_append("run_1", EventType.TASK_UPDATED, {"progress": 1})
+            raise ConcurrentWriteError("simulated concurrency race")
+        return original_append(*args, **kwargs)
+
+    monkeypatch.setattr(queue.storage, "append_event", flaky_append)
+    head = queue.storage.last_sequence("run_1")
+    revoked = queue.revoke("run_1", item.review_id, revoker="operator_race")
+    assert revoked.status == "revoked"
+    # The retry re-reads the head instead of reusing the stale sequence
+    assert expected_sequences == [head, head + 1]
+
+    # Exactly one durable event, and the replayed queue agrees with it
+    events = queue.storage.read_all_events("run_1")
+    rev_events = [e for e in events if e.type is EventType.APPROVAL_REVOKED]
+    assert len(rev_events) == 1
+    assert rev_events[0].payload["review_id"] == item.review_id
+    assert rev_events[0].payload["revoked_by"] == "operator_race"
+    replayed = queue.get_item("run_1", item.review_id)
+    assert replayed is not None
+    assert replayed.status == "revoked"
+
+
 def test_enqueue_records_the_callers_provenance(queue: ReviewQueue) -> None:
     """enqueue defaults to deterministic but must honour an agent source.
 
