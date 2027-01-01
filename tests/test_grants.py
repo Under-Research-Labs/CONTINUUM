@@ -295,9 +295,7 @@ def test_scan_grants_skips_a_completed_record_without_a_grant(db: str) -> None:
 
 
 @pytest.mark.parametrize("bad_key", [None, 7, 3.5, True, ["k1"], {"id": "k1"}])
-def test_scan_grants_ignores_non_string_keys_even_with_a_grant(
-    db: str, bad_key: object
-) -> None:
+def test_scan_grants_ignores_non_string_keys_even_with_a_grant(db: str, bad_key: object) -> None:
     """Every non-string key is skipped before a grant can be attached or spent."""
     with SQLiteStorage(db) as store:
         store.append_event(
