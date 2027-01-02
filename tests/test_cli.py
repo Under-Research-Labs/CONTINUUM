@@ -1526,6 +1526,457 @@ def test_lineage_issue_requires_a_purpose(db: str, tmp_path: Path) -> None:
     assert exc.value.code == 2
 
 
+def test_attest_verify_refuses_unknown_workload_provider(db: str, tmp_path: Path) -> None:
+    from continuum.security.attestation import generate_keypair
+
+    priv_pem, _ = generate_keypair()
+    key_file = tmp_path / "signer.pem"
+    key_file.write_text(priv_pem, encoding="utf-8")
+
+    attest_file = tmp_path / "run_1.attest.json"
+    code, _, err = run(
+        "--db",
+        db,
+        "attest",
+        "run_1",
+        "--key",
+        str(key_file),
+        "--out",
+        str(attest_file),
+    )
+    assert code == ExitCode.OK, err
+
+    code, out, _ = run(
+        "--db",
+        db,
+        "attest-verify",
+        "run_1",
+        "--attest",
+        str(attest_file),
+        "--workload-provider",
+        "unsupported",
+    )
+    assert code == ExitCode.CORRUPTED
+    assert "Attestation UNTRUSTED: workload identity provider unavailable" in out
+    assert "unknown workload identity provider 'unsupported'" in out
+
+    code, json_out, _ = run(
+        "--db",
+        db,
+        "--json",
+        "attest-verify",
+        "run_1",
+        "--attest",
+        str(attest_file),
+        "--workload-provider",
+        "unsupported",
+    )
+    assert code == ExitCode.CORRUPTED
+    payload = json.loads(json_out)
+    assert payload["run_id"] == "run_1"
+    assert payload["verdict"] == "UNTRUSTED"
+    assert "workload identity provider error:" in payload["reason"]
+
+
+def test_attest_verify_refuses_unbound_attestation_when_workload_identity_required(
+    db: str, tmp_path: Path
+) -> None:
+    from continuum.security.attestation import generate_keypair
+
+    priv_pem, _ = generate_keypair()
+    key_file = tmp_path / "signer.pem"
+    key_file.write_text(priv_pem, encoding="utf-8")
+
+    attest_file = tmp_path / "run_1.attest.json"
+    code, _, err = run(
+        "--db",
+        db,
+        "attest",
+        "run_1",
+        "--key",
+        str(key_file),
+        "--out",
+        str(attest_file),
+    )
+    assert code == ExitCode.OK, err
+
+    code, out, _ = run(
+        "--db",
+        db,
+        "attest-verify",
+        "run_1",
+        "--attest",
+        str(attest_file),
+        "--require-workload-identity",
+    )
+    assert code == ExitCode.CORRUPTED
+    assert (
+        "Attestation IDENTITY_MISMATCH: the attestation carries no workload "
+        "identity, but an identity constraint was requested."
+    ) in out
+
+    code, json_out, _ = run(
+        "--db",
+        db,
+        "--json",
+        "attest-verify",
+        "run_1",
+        "--attest",
+        str(attest_file),
+        "--require-workload-identity",
+    )
+    assert code == ExitCode.CORRUPTED
+    payload = json.loads(json_out)
+    assert payload["verdict"] == "IDENTITY_MISMATCH"
+    assert payload["signature_valid"] is True
+    assert payload["identity_valid"] is False
+    assert "workload_identity" not in payload
+
+
+def test_attest_verify_refuses_malformed_json_and_forged_signature(db: str, tmp_path: Path) -> None:
+    bad_json = tmp_path / "malformed.attest.json"
+    bad_json.write_text("{not valid json", encoding="utf-8")
+
+    code, out, err = run("--db", db, "attest-verify", "run_1", "--attest", str(bad_json))
+    assert code == ExitCode.ERROR
+    assert err.startswith("error:")
+    assert out == ""
+
+    forged = tmp_path / "forged.attest.json"
+    forged.write_text(
+        json.dumps(
+            {
+                "run_id": "run_1",
+                "trusted_through_seq": 1,
+                "chain_hash": "deadbeef",
+                "public_key": "not-a-pem-key",
+                "signature": "not-a-valid-signature",
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, out, _ = run("--db", db, "attest-verify", "run_1", "--attest", str(forged))
+    assert code == ExitCode.CORRUPTED
+    assert "Attestation UNTRUSTED: signature does not verify against the embedded key." in out
+
+    code, json_out, _ = run("--db", db, "--json", "attest-verify", "run_1", "--attest", str(forged))
+    assert code == ExitCode.CORRUPTED
+    payload = json.loads(json_out)
+    assert payload["verdict"] == "UNTRUSTED"
+    assert payload["signature_valid"] is False
+
+
+def test_lineage_issue_refuses_missing_or_unreadable_signing_key(
+    db: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CONTINUUM_SIGNER_KEY", raising=False)
+
+    code, out, err = run(
+        "--db",
+        db,
+        "lineage-issue",
+        "run_1",
+        "--purpose",
+        "delegated code review",
+    )
+    assert code == ExitCode.ERROR
+    assert "no signing key: pass --key PATH or set CONTINUUM_SIGNER_KEY" in err
+    assert out == ""
+
+    missing_key = tmp_path / "missing-issuer.pem"
+    code, out, err = run(
+        "--db",
+        db,
+        "lineage-issue",
+        "run_1",
+        "--key",
+        str(missing_key),
+        "--purpose",
+        "delegated code review",
+    )
+    assert code == ExitCode.ERROR
+    assert "cannot read signing key" in err
+    assert repr(str(missing_key)) in err
+    assert out == ""
+
+
+def test_lineage_issue_refuses_empty_or_unhashed_event_chain(
+    db: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    priv, _ = _issuer_keypair(tmp_path)
+
+    with SQLiteStorage(db) as store:
+        store.create_run(Run(run_id="empty_run", goal="Run without events"))
+
+    code, out, err = run(
+        "--db",
+        db,
+        "lineage-issue",
+        "empty_run",
+        "--key",
+        str(priv),
+        "--purpose",
+        "delegated code review",
+    )
+    assert code == ExitCode.ERROR
+    assert "run 'empty_run' has no events to attest" in err
+    assert out == ""
+
+    unhashed_head = Event(
+        run_id="run_1",
+        sequence=1,
+        type=EventType.RUN_STARTED,
+        payload={"goal": "Analyze 100 documents"},
+        hash=None,
+    )
+    monkeypatch.setattr(
+        SQLiteStorage,
+        "read_events",
+        lambda self, run_id, **kwargs: [unhashed_head],
+    )
+    code, out, err = run(
+        "--db",
+        db,
+        "lineage-issue",
+        "run_1",
+        "--key",
+        str(priv),
+        "--purpose",
+        "delegated code review",
+    )
+    assert code == ExitCode.ERROR
+    assert "run 'run_1' head event has no hash; the chain is incomplete" in err
+    assert out == ""
+
+
+def test_lineage_issue_binds_presigned_attestation_and_emits_to_stdout(
+    db: str, tmp_path: Path
+) -> None:
+    from continuum.security.attestation import generate_keypair
+
+    attester_priv_pem, _ = generate_keypair()
+    attester_key = tmp_path / "attester.pem"
+    attester_key.write_text(attester_priv_pem, encoding="utf-8")
+
+    attest_file = tmp_path / "run_1.attest.json"
+    code, _, err = run(
+        "--db",
+        db,
+        "attest",
+        "run_1",
+        "--key",
+        str(attester_key),
+        "--signer",
+        "third-party-attester",
+        "--out",
+        str(attest_file),
+    )
+    assert code == ExitCode.OK, err
+
+    issuer_priv, issuer_pub = _issuer_keypair(tmp_path)
+    code, out, err = run(
+        "--db",
+        db,
+        "lineage-issue",
+        "run_1",
+        "--key",
+        str(issuer_priv),
+        "--signer",
+        "delegator",
+        "--attest",
+        str(attest_file),
+        "--purpose",
+        "delegated code review",
+        "--expires-at",
+        "2099-01-01T00:00:00+00:00",
+    )
+    assert code == ExitCode.OK, err
+    doc = json.loads(out)
+    assert doc["run_id"] == "run_1"
+    assert doc["issuer"] == "delegator"
+    assert doc["attestation"]["signer"] == "third-party-attester"
+
+    code, json_out, err = run(
+        "--db",
+        db,
+        "--json",
+        "lineage-issue",
+        "run_1",
+        "--key",
+        str(issuer_priv),
+        "--signer",
+        "delegator",
+        "--attest",
+        str(attest_file),
+        "--purpose",
+        "delegated code review",
+        "--expires-at",
+        "2099-01-01T00:00:00+00:00",
+    )
+    assert code == ExitCode.OK, err
+    assert json.loads(json_out)["run_id"] == "run_1"
+
+    emitted_token = tmp_path / "stdout.lineage.json"
+    emitted_token.write_text(out, encoding="utf-8")
+    code, verify_out, _ = run(
+        "--db",
+        db,
+        "lineage-verify",
+        "run_1",
+        "--token",
+        str(emitted_token),
+        "--issuer-key",
+        str(issuer_pub),
+    )
+    assert code == ExitCode.OK, verify_out
+    assert "VALID" in verify_out
+
+
+def test_lineage_issue_refuses_missing_or_invalid_attestation_file(db: str, tmp_path: Path) -> None:
+    priv, _ = _issuer_keypair(tmp_path)
+    missing_attest = tmp_path / "missing.attest.json"
+
+    code, out, err = run(
+        "--db",
+        db,
+        "lineage-issue",
+        "run_1",
+        "--key",
+        str(priv),
+        "--attest",
+        str(missing_attest),
+        "--purpose",
+        "delegated code review",
+    )
+    assert code == ExitCode.NOT_FOUND
+    assert "error: cannot read attestation" in err
+    assert repr(str(missing_attest)) in err
+    assert out == ""
+
+    bad_json = tmp_path / "bad.attest.json"
+    bad_json.write_text("{not valid json", encoding="utf-8")
+    code, out, err = run(
+        "--db",
+        db,
+        "lineage-issue",
+        "run_1",
+        "--key",
+        str(priv),
+        "--attest",
+        str(bad_json),
+        "--purpose",
+        "delegated code review",
+    )
+    assert code == ExitCode.ERROR
+    assert err.startswith("error:")
+    assert out == ""
+
+    forged_attest = tmp_path / "forged.attest.json"
+    forged_attest.write_text(
+        json.dumps({"run_id": "run_1", "trusted_through_seq": 1, "signature": "bad"}),
+        encoding="utf-8",
+    )
+    code, out, err = run(
+        "--db",
+        db,
+        "lineage-issue",
+        "run_1",
+        "--key",
+        str(priv),
+        "--attest",
+        str(forged_attest),
+        "--purpose",
+        "delegated code review",
+    )
+    assert code == ExitCode.ERROR
+    assert "signature does not verify" in err
+    assert out == ""
+
+
+def test_lineage_verify_refusal_branches_and_advisories(db: str, tmp_path: Path) -> None:
+    priv, _ = _issuer_keypair(tmp_path)
+    token_file = tmp_path / "run_1.lineage.json"
+    code, _, err = run(
+        "--db",
+        db,
+        "lineage-issue",
+        "run_1",
+        "--key",
+        str(priv),
+        "--purpose",
+        "delegated code review",
+        "--audience",
+        "reviewer-svc",
+        "--out",
+        str(token_file),
+    )
+    assert code == ExitCode.OK, err
+
+    code, out, _ = run(
+        "lineage-verify",
+        "--token",
+        str(token_file),
+        "--audience",
+        "deploy-svc",
+    )
+    assert code == ExitCode.CORRUPTED
+    assert "Lineage token WRONG_AUDIENCE:" in out
+    assert "Advisory: no contract supplied" in out
+
+    code, json_out, _ = run(
+        "--json",
+        "lineage-verify",
+        "--token",
+        str(token_file),
+        "--audience",
+        "deploy-svc",
+    )
+    assert code == ExitCode.CORRUPTED
+    payload = json.loads(json_out)
+    assert payload["verdict"] == "WRONG_AUDIENCE"
+    assert any("audience mismatch" in reason for reason in payload["reasons"])
+    assert any("contract_integrity_hash" in adv for adv in payload["advisories"])
+
+    malformed_token = tmp_path / "malformed.lineage.json"
+    malformed_token.write_text("{not valid json", encoding="utf-8")
+    code, out, _ = run("lineage-verify", "--token", str(malformed_token))
+    assert code == ExitCode.CORRUPTED
+    assert "Lineage token MALFORMED:" in out
+
+    code, json_out, _ = run("--json", "lineage-verify", "--token", str(malformed_token))
+    assert code == ExitCode.CORRUPTED
+    malformed_payload = json.loads(json_out)
+    assert malformed_payload["verdict"] == "MALFORMED"
+    assert malformed_payload["run_id"] is None
+    assert malformed_payload["issuer_key_id"] is None
+
+
+def test_lineage_verify_guards_against_valid_verdict_without_parsed_token(
+    db: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+
+    from continuum.security.lineage import TokenVerdict, TokenVerification
+
+    cli_main = importlib.import_module("continuum.cli.main")
+    token_file = tmp_path / "placeholder.lineage.json"
+    token_file.write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(
+        cli_main,
+        "verify_token",
+        lambda *args, **kwargs: TokenVerification(verdict=TokenVerdict.VALID, token=None),
+    )
+
+    with pytest.raises(ValueError, match="a VALID verdict must carry the parsed token"):
+        run("lineage-verify", "--token", str(token_file))
+
+    code, out, err = run("--db", db, "lineage-verify", "run_1", "--token", str(token_file))
+    assert code == ExitCode.ERROR
+    assert "a VALID verdict must carry the parsed token" in err
+    assert out == ""
+
+
 # --- provenance view (issue #148) ------------------------------------------- #
 
 
