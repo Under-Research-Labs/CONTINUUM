@@ -5,14 +5,27 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from continuum.actions import ActionLedger
 from continuum.cli import ExitCode, main
-from continuum.events import EventType
+from continuum.events import (
+    AppendOnlyViolation,
+    Event,
+    EventLog,
+    EventType,
+    IntegrityReport,
+    IntegrityViolation,
+)
 from continuum.models import Origin, Run
-from continuum.recovery.amend import amend_run, parse_refusal_target
+from continuum.recovery.amend import (
+    _resolve_insert_index,
+    _validate_candidate_log,
+    amend_run,
+    parse_refusal_target,
+)
 from continuum.recovery.fork import approve_fork
 from continuum.recovery.gate import EditPreconditionError
 from continuum.recovery.restore import approve_restore
@@ -368,6 +381,280 @@ def test_amend_rejects_dangling_caused_by_and_archived_events(tmp_path: Path) ->
                 event_id=ev_source.event_id,
                 reason="cannot rewrite archived prefix",
             )
+        assert store.verify_events("run_amend").ok is True
+
+
+def _append_updates(store: SQLiteStorage) -> tuple[Event, Event]:
+    """Append two events after the seeded RUN_STARTED and DECISION_CREATED."""
+    first = store.append_event("run_amend", EventType.TASK_UPDATED, {"completed": 1})
+    second = store.append_event("run_amend", EventType.TASK_UPDATED, {"completed": 2})
+    return first, second
+
+
+def _assert_refused(store: SQLiteStorage, message: str, **kwargs: Any) -> None:
+    """The amendment raises exactly ``message`` and leaves the live log as it was."""
+    before = store.read_events("run_amend")
+    with pytest.raises(ValueError) as excinfo:
+        amend_run(store, "run_amend", reason="expected refusal", **kwargs)
+    assert str(excinfo.value) == message
+    assert store.read_events("run_amend") == before
+    assert store.verify_events("run_amend").ok is True
+
+
+def test_amend_refuses_targets_it_cannot_locate(tmp_path: Path) -> None:
+    db = str(tmp_path / "amend_targets.db")
+    _seed_run_with_checkpoint(db)
+
+    with SQLiteStorage(db) as store:
+        first, _ = _append_updates(store)
+        exactly_one = "specify exactly one of sequence or event_id"
+        _assert_refused(store, exactly_one, operation="remove-event")
+        _assert_refused(
+            store,
+            exactly_one,
+            operation="remove-event",
+            sequence=first.sequence,
+            event_id=first.event_id,
+        )
+        _assert_refused(
+            store, "no live event at sequence 99", operation="remove-event", sequence=99
+        )
+        _assert_refused(
+            store,
+            "no live event with event_id 'event_missing'",
+            operation="modify-payload",
+            event_id="event_missing",
+            payload={"completed": 3},
+        )
+
+
+def test_amend_refuses_invalid_insert_positions(tmp_path: Path) -> None:
+    db = str(tmp_path / "amend_positions.db")
+    _seed_run_with_checkpoint(db)
+
+    with SQLiteStorage(db) as store:
+        insert: dict[str, Any] = {
+            "operation": "insert-event",
+            "event_type": EventType.TASK_UPDATED,
+            "payload": {"completed": 1},
+        }
+        _assert_refused(
+            store,
+            "specify at most one of after_sequence, before_sequence, "
+            "after_event_id, before_event_id",
+            after_sequence=1,
+            before_sequence=2,
+            **insert,
+        )
+        before_start = "cannot insert before RUN_STARTED at sequence 1"
+        run_started = store.read_events("run_amend")[0]
+        _assert_refused(store, before_start, before_event_id=run_started.event_id, **insert)
+        _assert_refused(store, before_start, after_sequence=0, **insert)
+
+
+@pytest.mark.parametrize("position", ["after_event_id", "before_event_id", "before_sequence"])
+def test_amend_insert_position_reseals_the_chain(tmp_path: Path, position: str) -> None:
+    db = str(tmp_path / "amend_insert_position.db")
+    _seed_run_with_checkpoint(db)
+
+    with SQLiteStorage(db) as store:
+        first, second = _append_updates(store)
+        # Three ways to name the slot between the two updates.
+        anchor = {
+            "after_event_id": first.event_id,
+            "before_event_id": second.event_id,
+            "before_sequence": second.sequence,
+        }[position]
+        result = amend_run(
+            store,
+            "run_amend",
+            operation="insert-event",
+            event_type=EventType.TASK_UPDATED,
+            payload={"completed": 1, "pending": 4},
+            reason="record a missed update",
+            **{position: anchor},  # type: ignore[arg-type]
+        )
+        assert result.target_sequence == second.sequence
+        assert result.recomputed_from_sequence == second.sequence
+        assert result.recomputed_count == 2
+
+        events = store.read_events("run_amend")
+        assert [e.event_id for e in events[2:]] == [
+            first.event_id,
+            result.target_event_id,
+            second.event_id,
+            result.amendment_event.event_id,
+        ]
+        assert [e.sequence for e in events] == list(range(1, len(events) + 1))
+        assert store.verify_events("run_amend").ok is True
+
+
+def test_resolve_insert_index_after_zero_is_the_front_without_run_started() -> None:
+    log = EventLog()
+    log.append("run_amend", EventType.TASK_UPDATED, {"completed": 1})
+    index = _resolve_insert_index(
+        log.events("run_amend"),
+        (),
+        after_sequence=0,
+        before_sequence=None,
+        after_event_id=None,
+        before_event_id=None,
+    )
+    assert index == 0
+
+
+def test_amend_refuses_archived_sequence_and_compaction_anchor(tmp_path: Path) -> None:
+    db = str(tmp_path / "amend_compacted.db")
+    _seed_run_with_checkpoint(db)
+
+    with SQLiteStorage(db) as store:
+        store.compact_run("run_amend")
+        _assert_refused(
+            store,
+            "cannot amend archived event at sequence 2",
+            operation="remove-event",
+            sequence=2,
+        )
+        anchor = next(
+            e for e in store.read_events("run_amend") if e.type is EventType.EVENT_LOG_ANCHORED
+        )
+        _assert_refused(
+            store,
+            "cannot modify protected structural event EVENT_LOG_ANCHORED "
+            f"at sequence {anchor.sequence}",
+            operation="modify-payload",
+            sequence=anchor.sequence,
+            payload={},
+        )
+
+
+def test_amend_refuses_incomplete_or_unsupported_operations(tmp_path: Path) -> None:
+    db = str(tmp_path / "amend_operations.db")
+    _seed_run_with_checkpoint(db)
+
+    with SQLiteStorage(db) as store:
+        _assert_refused(store, "insert-event requires event_type", operation="insert-event")
+        for protected in ("RUN_STARTED", "EVENT_LOG_ANCHORED"):
+            _assert_refused(
+                store,
+                f"cannot insert protected structural event type {protected}",
+                operation="insert-event",
+                event_type=protected,
+            )
+        _assert_refused(
+            store, "modify-payload requires payload", operation="modify-payload", sequence=2
+        )
+        _assert_refused(
+            store,
+            "unsupported amendment operation: 'rename-event'",
+            operation="rename-event",
+            sequence=2,
+        )
+
+
+def test_amend_refuses_dangling_causer_and_unprojectable_payload(tmp_path: Path) -> None:
+    db = str(tmp_path / "amend_replay.db")
+    _seed_run_with_checkpoint(db)
+
+    with SQLiteStorage(db) as store:
+        cause, _ = _append_updates(store)
+        effect = store.append_event(
+            "run_amend",
+            EventType.TASK_UPDATED,
+            {"completed": 3},
+            causer_event_id=cause.event_id,
+        )
+        # Removing the cause moves the effect one sequence down and leaves its link dangling.
+        _assert_refused(
+            store,
+            f"event seq {effect.sequence - 1} ({effect.event_id}) references missing "
+            f"causer_event_id {cause.event_id!r}",
+            operation="remove-event",
+            event_id=cause.event_id,
+        )
+
+        decision = store.read_events("run_amend")[1]
+        _assert_refused(
+            store,
+            f"event {decision.event_id} (DECISION_CREATED) is missing required field 'decision_id'",
+            operation="modify-payload",
+            sequence=decision.sequence,
+            payload={"decision": "no id"},
+        )
+
+
+def test_validate_candidate_log_refuses_a_malformed_chain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log = EventLog()
+    log.append("run_amend", EventType.RUN_STARTED, {"goal": "recover safely"})
+    log.append("run_amend", EventType.TASK_UPDATED, {"completed": 1})
+    started, update = log.events("run_amend")
+
+    edited = update.model_copy(update={"payload": {"completed": 9}})
+    with pytest.raises(AppendOnlyViolation) as violation:
+        _validate_candidate_log("run_amend", (), (started, edited))
+    assert str(violation.value) == "run run_amend seq 2: event hash does not match content"
+
+    # EventLog.extend refuses a bad chain first, so the report check needs a stubbed verify.
+    broken = IntegrityViolation(
+        kind="BROKEN_CHAIN",
+        run_id="run_amend",
+        sequence=2,
+        event_id=update.event_id,
+        detail="prev_hash mismatch",
+    )
+    for violations, detail in (
+        ([broken], "prev_hash mismatch"),
+        ([], "hash verification failed"),
+    ):
+        report = IntegrityReport(ok=False, checked=2, violations=violations)
+
+        def verify(
+            self: EventLog, run_id: str, report: IntegrityReport = report
+        ) -> IntegrityReport:
+            assert run_id == "run_amend"
+            return report
+
+        monkeypatch.setattr(EventLog, "verify", verify)
+        with pytest.raises(ValueError) as excinfo:
+            _validate_candidate_log("run_amend", (), (started, update))
+        assert str(excinfo.value) == f"amended log failed hash-chain verification: {detail}"
+
+
+def test_amend_allow_partial_commits_and_reports_the_remaining_refusal(tmp_path: Path) -> None:
+    db = str(tmp_path / "amend_partial.db")
+    anchor = _seed_run_with_checkpoint(db)
+
+    with SQLiteStorage(db) as store:
+        for approval_id in ("apr_settled", "apr_open"):
+            store.append_event(
+                "run_amend",
+                EventType.APPROVAL_GRANTED,
+                {"approval_id": approval_id, "subject": "deploy"},
+            )
+        result = amend_run(
+            store,
+            "run_amend",
+            operation="insert-event",
+            event_type=EventType.APPROVAL_REVOKED,
+            payload={"approval_id": "apr_settled"},
+            reason="settle one of two approvals",
+            refusal=parse_refusal_target(edit_type="restore", anchor=anchor),
+            allow_partial=True,
+        )
+        assert result.refusal_resolved is False
+        assert result.remaining_rationale is not None
+        remaining = result.remaining_rationale["unsettled_authorizations"]
+        assert [item["approval_id"] for item in remaining] == ["apr_open"]
+
+        inserted, recorded = store.read_events("run_amend")[-2:]
+        assert inserted.type is EventType.APPROVAL_REVOKED
+        assert inserted.event_id == result.target_event_id
+        assert inserted.payload["approval_id"] == "apr_settled"
+        assert recorded.type is EventType.AMENDMENT
+        assert recorded.payload["refusal"]["resolved"] is False
+        assert recorded.payload["refusal"]["remaining_rationale"] == result.remaining_rationale
         assert store.verify_events("run_amend").ok is True
 
 
