@@ -18,7 +18,9 @@ enforcement would gate nothing.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import hashlib
+import hmac
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -296,7 +298,17 @@ def _verify_against_version(contract: RecoveryContract, version: int) -> str | N
     return digest if contract.integrity_hash == digest else None
 
 
-def verify_contract_detailed(contract: RecoveryContract) -> ContractVerification:
+def _keyed_contract_digest(contract: RecoveryContract, version: int, key: bytes) -> str:
+    payload = canonical_digest_input(contract, version).encode("utf-8")
+    return hmac.new(key, payload, hashlib.sha256).hexdigest()
+
+
+def verify_contract_detailed(
+    contract: RecoveryContract,
+    *,
+    keys: Mapping[str, bytes] | None = None,
+    require_keyed: bool = False,
+) -> ContractVerification:
     """Verify a contract and report which version's rules accepted it.
 
     Compatibility policy, applied in order:
@@ -330,6 +342,42 @@ def verify_contract_detailed(contract: RecoveryContract) -> ContractVerification
             ),
         )
 
+    if contract.seal_key_id is not None:
+        if keys is None or contract.seal_key_id not in keys:
+            return ContractVerification(
+                verified=False,
+                version=declared,
+                reason=f"unknown or missing seal key {contract.seal_key_id!r}",
+            )
+        key = keys[contract.seal_key_id]
+        if not key:
+            return ContractVerification(
+                verified=False,
+                version=declared,
+                reason=f"empty seal key for {contract.seal_key_id!r}",
+            )
+        expected = _keyed_contract_digest(contract, declared, key)
+        if hmac.compare_digest(expected, contract.integrity_hash):
+            return ContractVerification(
+                verified=True,
+                version=declared,
+                tried_versions=(declared,),
+                reason=f"verified keyed HMAC seal with key {contract.seal_key_id!r}",
+            )
+        return ContractVerification(
+            verified=False,
+            version=declared,
+            tried_versions=(declared,),
+            reason=f"keyed HMAC seal mismatch for key {contract.seal_key_id!r}",
+        )
+
+    if require_keyed:
+        return ContractVerification(
+            verified=False,
+            version=declared,
+            reason="unkeyed contract rejected: keyed seal required",
+        )
+
     # The declared version first: it is what the producer says it sealed under.
     # Then older versions in descending order, which is the only direction a
     # compatibility path can run -- a newer version's digest covers fields the
@@ -359,23 +407,50 @@ def verify_contract_detailed(contract: RecoveryContract) -> ContractVerification
     )
 
 
-def seal_contract(contract: RecoveryContract) -> RecoveryContract:
+def seal_contract(
+    contract: RecoveryContract,
+    *,
+    key_id: str | None = None,
+    key: bytes | None = None,
+) -> RecoveryContract:
     """Attach an integrity hash covering the contract's published terms."""
-    return contract.model_copy(
+    if key_id is None and key is None:
+        return contract.model_copy(
+            update={
+                "integrity_hash": contract_digest(contract, CURRENT_CONTRACT_VERSION),
+                "contract_version": CURRENT_CONTRACT_VERSION,
+            }
+        )
+    if key_id is None or not key_id.strip():
+        raise ValueError("keyed sealing requires a non-empty key_id")
+    if key is None or len(key) == 0:
+        raise ValueError("keyed sealing requires a non-empty key")
+    normalized_id = key_id.strip()
+    sealed_with_id = contract.model_copy(
         update={
-            "integrity_hash": contract_digest(contract, CURRENT_CONTRACT_VERSION),
+            "seal_key_id": normalized_id,
             "contract_version": CURRENT_CONTRACT_VERSION,
+        }
+    )
+    return sealed_with_id.model_copy(
+        update={
+            "integrity_hash": _keyed_contract_digest(sealed_with_id, CURRENT_CONTRACT_VERSION, key),
         }
     )
 
 
-def verify_contract(contract: RecoveryContract) -> bool:
+def verify_contract(
+    contract: RecoveryContract,
+    *,
+    keys: Mapping[str, bytes] | None = None,
+    require_keyed: bool = False,
+) -> bool:
     """Whether a contract still matches the terms it was sealed with.
 
     Boolean wrapper over ``verify_contract_detailed`` for callers that only
     need the verdict. Use the detailed form for diagnostics.
     """
-    return verify_contract_detailed(contract).verified
+    return verify_contract_detailed(contract, keys=keys, require_keyed=require_keyed).verified
 
 
 def build_contract(
@@ -395,6 +470,8 @@ def build_contract(
     liveness: dict[str, object] | None = None,
     triggering_risks: list[str] | None = None,
     admissibility: Any | None = None,
+    key_id: str | None = None,
+    key: bytes | None = None,
 ) -> RecoveryContract:
     """Assemble a sealed, deterministic contract.
 
@@ -517,7 +594,7 @@ def build_contract(
         triggering_risks=triggering_risks or [],
         created_at=utcnow(),
     )
-    return seal_contract(contract)
+    return seal_contract(contract, key_id=key_id, key=key)
 
 
 def _validation_evidence(report: StateValidationResult) -> list[str]:

@@ -1667,6 +1667,7 @@ class StateValidationResult(BaseModel):
 
     run_id: str
     checkpoint_version: int = 0
+    seal_key_id: str | None = None
     statuses: list[ComponentValidationEntry] = Field(default_factory=list)
     safe_to_resume: bool = False
     recovery_mode: RecoveryMode | None = None
@@ -1688,6 +1689,7 @@ class RecoveryContract(BaseModel):
 
     run_id: str
     checkpoint_version: int = 0
+    seal_key_id: str | None = None
     #: The compatibility version whose digest rules this contract was sealed
     #: under (issue #764). ``build_contract`` always writes the current one.
     #: An absent key on the wire means the payload predates versioning, so the
