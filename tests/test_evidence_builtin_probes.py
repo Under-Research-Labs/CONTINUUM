@@ -221,6 +221,33 @@ def test_http_status_settles_true_false_and_keeps_ambiguous_unresolved(tmp_path:
 # --- sql_query -------------------------------------------------------------------- #
 
 
+@pytest.mark.parametrize(
+    ("field", "mapping", "arguments"),
+    [
+        ("params", {"invoice": "INV-1"}, {"invoice": "ignored"}),
+        ("param_keys", {"invoice": "invoice_id"}, {"invoice_id": "INV-1"}),
+    ],
+)
+def test_sql_query_named_parameters(
+    tmp_path: Path, field: str, mapping: dict[str, str], arguments: dict[str, str]
+) -> None:
+    spec = {
+        "type": "sql_query",
+        "dsn": ":memory:",
+        "query": "SELECT :invoice",
+        field: mapping,
+        "expected_value": "INV-1",
+    }
+    probes = load_reconcilers(_write_registry(tmp_path, {"db.send": spec}))
+    assert probes["db.send"][field] == mapping
+
+    db = tmp_path / "ledger.sqlite"
+    _seed_pending(db, "db.send", arguments)
+    with SQLiteStorage(str(db)) as store:
+        report = settle_run(store, "run_1", probes)
+    assert report.settled == 1 and report.settled_true
+
+
 def test_sql_query_sqlite_settles_true_false_and_error(tmp_path: Path) -> None:
     target_db = tmp_path / "app.sqlite"
     with sqlite3.connect(target_db) as conn:
