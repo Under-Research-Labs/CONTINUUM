@@ -609,7 +609,14 @@ def test_validate_candidate_log_refuses_a_malformed_chain(
         ([], "hash verification failed"),
     ):
         report = IntegrityReport(ok=False, checked=2, violations=violations)
-        monkeypatch.setattr(EventLog, "verify", lambda self, run_id, report=report: report)
+
+        def verify(
+            self: EventLog, run_id: str, report: IntegrityReport = report
+        ) -> IntegrityReport:
+            assert run_id == "run_amend"
+            return report
+
+        monkeypatch.setattr(EventLog, "verify", verify)
         with pytest.raises(ValueError) as excinfo:
             _validate_candidate_log("run_amend", (), (started, update))
         assert str(excinfo.value) == f"amended log failed hash-chain verification: {detail}"
@@ -641,7 +648,10 @@ def test_amend_allow_partial_commits_and_reports_the_remaining_refusal(tmp_path:
         remaining = result.remaining_rationale["unsettled_authorizations"]
         assert [item["approval_id"] for item in remaining] == ["apr_open"]
 
-        recorded = store.read_events("run_amend")[-1]
+        inserted, recorded = store.read_events("run_amend")[-2:]
+        assert inserted.type is EventType.APPROVAL_REVOKED
+        assert inserted.event_id == result.target_event_id
+        assert inserted.payload["approval_id"] == "apr_settled"
         assert recorded.type is EventType.AMENDMENT
         assert recorded.payload["refusal"]["resolved"] is False
         assert recorded.payload["refusal"]["remaining_rationale"] == result.remaining_rationale
