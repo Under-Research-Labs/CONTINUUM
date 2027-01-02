@@ -11,7 +11,17 @@ from typing import Any
 
 import pytest
 
+from continuum.adapters import registry
 from continuum.benchmark.phase6 import RecoveryOutcome, run_scenario, scenarios
+
+
+@pytest.fixture(autouse=True)
+def _isolated_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the scenario's ``fail_p6`` adapter out of the process-wide registry."""
+    isolated = registry.AdapterRegistry()
+    for name in registry.list_adapters():
+        isolated.register(name, registry._REGISTRY._factories[name])
+    monkeypatch.setattr(registry, "_REGISTRY", isolated)
 
 
 @pytest.mark.parametrize("method", ["capture_state", "restore_state", "intercept_action"])
@@ -34,21 +44,26 @@ def test_failing_adapter_raises_from_every_capability(
 
 
 def test_swallowed_adapter_failure_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(scenarios, "recover", lambda *args, **kwargs: None)
+    calls: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(scenarios, "recover", lambda *args, **kwargs: calls.append(args))
 
     result = run_scenario("adapter_failure", scenarios.scenario_adapter_failure_across_environments)
 
     assert result.outcome is RecoveryOutcome.FAIL
     assert "FAIL: adapter failure was swallowed instead of surfaced" in result.notes
+    assert [args[:2] for args in calls] == [("fail_p6", "x")]
 
 
 def test_append_while_lease_is_held_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    appended: list[str] = []
+
     class UnlockedLedger:
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             self._entries: list[Any] = []
 
         def append_decision(self, run_id: str, contract: Any) -> None:
             self._entries.append(contract)
+            appended.append(run_id)
 
         def entries(self, run_id: str) -> list[Any]:
             return self._entries
@@ -59,3 +74,5 @@ def test_append_while_lease_is_held_is_reported(monkeypatch: pytest.MonkeyPatch)
 
     assert result.outcome is RecoveryOutcome.FAIL
     assert "FAIL: second holder appended while the lease was held" in result.notes
+    # Once while the lease was held, once after it was released.
+    assert appended == ["run_1", "run_1"]
