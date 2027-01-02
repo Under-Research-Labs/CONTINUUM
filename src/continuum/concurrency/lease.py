@@ -284,3 +284,31 @@ class SQLiteLeaseCoordinator(LeaseCoordinator):
         if connection is not None:
             with suppress(Exception):
                 connection.close()
+
+
+def validate_lease_config(
+    lease: LeaseCoordinator | None,
+    holder_id: str | None,
+) -> str | None:
+    """Validate that a configured ``lease`` has a non-empty ``holder_id``."""
+    normalized = holder_id.strip() if isinstance(holder_id, str) else None
+    if lease is not None and not normalized:
+        raise ValueError("lease requires a non-empty holder_id")
+    return normalized or None
+
+
+def resolve_lease_from_config(
+    lease_db: str | None = None,
+    holder_id: str | None = None,
+) -> tuple[SQLiteLeaseCoordinator | None, str | None]:
+    """Build a ``SQLiteLeaseCoordinator`` from explicit args or environment."""
+    import os
+
+    db = lease_db or os.environ.get("CONTINUUM_LEASE_DB")
+    hid = holder_id or os.environ.get("CONTINUUM_HOLDER_ID")
+    normalized_hid = hid.strip() if isinstance(hid, str) else None
+    if db:
+        if not normalized_hid:
+            raise ValueError("lease_db / CONTINUUM_LEASE_DB requires a non-empty holder_id")
+        return SQLiteLeaseCoordinator(url=db), normalized_hid
+    return None, normalized_hid or None

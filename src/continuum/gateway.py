@@ -884,6 +884,9 @@ class GatewayServer:
         gate_config: Mapping[str, Any] | None = None,
         authorizations: Mapping[str, Any] | None = None,
         audit_events: bool = False,
+        *,
+        lease: Any = None,
+        holder_id: str | None = None,
     ) -> None:
         """Bind the proxy and build the handler that enforces ``routes``.
 
@@ -891,6 +894,8 @@ class GatewayServer:
         :attr:`port`. ``run_id`` of ``None`` resolves the active run per
         request, so the proxy can start before the run does.
         """
+        from continuum.concurrency.lease import validate_lease_config
+
         self._storage_factory = storage_factory
         self._run_id = run_id
         self._routes = routes
@@ -899,6 +904,8 @@ class GatewayServer:
         self._authorizations = authorizations
         self._audit_events = audit_events
         self.audit_records: list[dict[str, Any]] = []
+        self._lease = lease
+        self._holder_id = validate_lease_config(lease, holder_id)
         server = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -1153,7 +1160,9 @@ class GatewayServer:
                         resp = conn.getresponse()
                         resp_body = _read_bounded_response(resp, MAX_RESPONSE_BYTES)
                         if resp_body is None:
-                            ActionLedger(storage, run_id).fail(
+                            ActionLedger(
+                                storage, run_id, lease=server._lease, holder_id=server._holder_id
+                            ).fail(
                                 decision.key,
                                 f"upstream response exceeds {MAX_RESPONSE_BYTES} bytes",
                                 certain=False,
@@ -1162,7 +1171,9 @@ class GatewayServer:
                             return
                         status = resp.status
                     except (OSError, http_client.HTTPException) as exc:
-                        ledger = ActionLedger(storage, run_id)
+                        ledger = ActionLedger(
+                            storage, run_id, lease=server._lease, holder_id=server._holder_id
+                        )
                         ledger.fail(decision.key, f"upstream I/O error: {exc}", certain=False)
                         self._respond(
                             502, {"error": "upstream unreachable", "detail": str(exc)[:200]}
@@ -1173,7 +1184,9 @@ class GatewayServer:
                         if close:
                             close()
 
-                    ledger = ActionLedger(storage, run_id)
+                    ledger = ActionLedger(
+                        storage, run_id, lease=server._lease, holder_id=server._holder_id
+                    )
                     is_mutating = method.upper() in MUTATING_METHODS
                     audit_payload: dict[str, Any] = {
                         "tool": "http",

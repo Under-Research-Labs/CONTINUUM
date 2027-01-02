@@ -36,6 +36,7 @@ from typing import Any, TextIO, cast
 
 from continuum.actions.ledger import ActionLedger
 from continuum.adapters.generic import GenericAgentAdapter
+from continuum.concurrency.lease import LeaseCoordinator, validate_lease_config
 from continuum.environment import StaticProvider, capture
 from continuum.events import Event, EventType
 from continuum.models import (
@@ -367,11 +368,15 @@ class SidecarServer:
         *,
         storage: Storage | None = None,
         auth: SidecarAuth | None = None,
+        lease: LeaseCoordinator | None = None,
+        holder_id: str | None = None,
     ) -> None:
         self.database = database or os.environ.get("CONTINUUM_DB") or "continuum.db"
         self.storage: Storage = storage or open_storage(self.database)
         self.adapter = GenericAgentAdapter(self.storage)
         self.auth = auth or SidecarAuth.from_environ()
+        self.lease = lease
+        self.holder_id = validate_lease_config(lease, holder_id)
 
     # -- core helpers (mirror ContinuumMCP) ---------------------------------- #
 
@@ -404,7 +409,13 @@ class SidecarServer:
         return run
 
     def _ledger(self, run_id: str) -> ActionLedger:
-        return ActionLedger(self.storage, run_id, source=AGENT_SOURCE)
+        return ActionLedger(
+            self.storage,
+            run_id,
+            source=AGENT_SOURCE,
+            lease=self.lease,
+            holder_id=self.holder_id,
+        )
 
     def _append_projectable(
         self,
@@ -550,8 +561,11 @@ class SidecarServer:
         return 0
 
     def close(self) -> None:
-        """Close the backing storage."""
+        """Close the backing storage and any configured lease coordinator."""
         self.storage.close()
+        close_lease = getattr(self.lease, "close", None)
+        if callable(close_lease):
+            close_lease()
 
 
 class SidecarHTTP:

@@ -58,6 +58,7 @@ from typing import TYPE_CHECKING, Any
 
 from continuum.actions.ledger import ActionLedger
 from continuum.adapters.generic import GenericAgentAdapter
+from continuum.concurrency.lease import LeaseCoordinator, validate_lease_config
 from continuum.environment import StaticProvider, capture
 from continuum.events import Event, EventType
 from continuum.mcp.authz import (
@@ -485,13 +486,25 @@ def _declare_dependencies(ctx: ContinuumMCP, run_id: str, env: Mapping[str, str]
 class ContinuumMCP:
     """Holds the storage handle and adapter shared by every tool."""
 
-    def __init__(self, database: str | None = None, *, storage: Storage | None = None) -> None:
+    def __init__(
+        self,
+        database: str | None = None,
+        *,
+        storage: Storage | None = None,
+        lease: LeaseCoordinator | None = None,
+        holder_id: str | None = None,
+    ) -> None:
         self.database = resolve_database(database)
         self.storage: Storage = storage or _open_server_storage(self.database)
         self.adapter = GenericAgentAdapter(self.storage)
+        self.lease = lease
+        self.holder_id = validate_lease_config(lease, holder_id)
 
     def close(self) -> None:
         self.storage.close()
+        close_lease = getattr(self.lease, "close", None)
+        if callable(close_lease):
+            close_lease()
 
     # -- helpers shared by the tools -------------------------------------- #
 
@@ -551,7 +564,13 @@ class ContinuumMCP:
         return run
 
     def ledger(self, run_id: str) -> ActionLedger:
-        return ActionLedger(self.storage, run_id, source=AGENT_SOURCE)
+        return ActionLedger(
+            self.storage,
+            run_id,
+            source=AGENT_SOURCE,
+            lease=self.lease,
+            holder_id=self.holder_id,
+        )
 
 
 class _ClientNameObserver:
