@@ -8,6 +8,7 @@ guarantee, not a formatting detail.
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -1642,6 +1643,9 @@ def test_attest_verify_refuses_malformed_json_and_forged_signature(db: str, tmp_
     assert err.startswith("error:")
     assert out == ""
 
+    from continuum.security.attestation import ATTESTATION_ALGORITHM, generate_keypair
+
+    _, pub_pem = generate_keypair()
     forged = tmp_path / "forged.attest.json"
     forged.write_text(
         json.dumps(
@@ -1649,8 +1653,11 @@ def test_attest_verify_refuses_malformed_json_and_forged_signature(db: str, tmp_
                 "run_id": "run_1",
                 "trusted_through_seq": 1,
                 "chain_hash": "deadbeef",
-                "public_key": "not-a-pem-key",
-                "signature": "not-a-valid-signature",
+                "signer": "forger",
+                "timestamp": "2026-01-01T00:00:00+00:00",
+                "public_key": pub_pem,
+                "algorithm": ATTESTATION_ALGORITHM,
+                "signature": base64.b64encode(b"\x00" * 64).decode("ascii"),
             }
         ),
         encoding="utf-8",
@@ -1792,9 +1799,15 @@ def test_lineage_issue_binds_presigned_attestation_and_emits_to_stdout(
     )
     assert code == ExitCode.OK, err
     doc = json.loads(out)
+    assert out.rstrip("\n") == json.dumps(
+        doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
     assert doc["run_id"] == "run_1"
     assert doc["issuer"] == "delegator"
     assert doc["attestation"]["signer"] == "third-party-attester"
+
+    expected_attest = json.loads(attest_file.read_text(encoding="utf-8"))
+    assert doc["attestation"] == expected_attest
 
     code, json_out, err = run(
         "--db",
@@ -1814,7 +1827,12 @@ def test_lineage_issue_binds_presigned_attestation_and_emits_to_stdout(
         "2099-01-01T00:00:00+00:00",
     )
     assert code == ExitCode.OK, err
-    assert json.loads(json_out)["run_id"] == "run_1"
+    json_doc = json.loads(json_out)
+    assert json_doc["run_id"] == "run_1"
+    assert json_doc["attestation"] == expected_attest
+    from continuum.security.attestation import verify_attestation
+
+    assert verify_attestation(json_doc["attestation"]) is True
 
     emitted_token = tmp_path / "stdout.lineage.json"
     emitted_token.write_text(out, encoding="utf-8")
@@ -1871,9 +1889,23 @@ def test_lineage_issue_refuses_missing_or_invalid_attestation_file(db: str, tmp_
     assert err.startswith("error:")
     assert out == ""
 
+    from continuum.security.attestation import ATTESTATION_ALGORITHM, generate_keypair
+
+    _, pub_pem = generate_keypair()
     forged_attest = tmp_path / "forged.attest.json"
     forged_attest.write_text(
-        json.dumps({"run_id": "run_1", "trusted_through_seq": 1, "signature": "bad"}),
+        json.dumps(
+            {
+                "run_id": "run_1",
+                "trusted_through_seq": 1,
+                "chain_hash": "deadbeef",
+                "signer": "forger",
+                "timestamp": "2026-01-01T00:00:00+00:00",
+                "public_key": pub_pem,
+                "algorithm": ATTESTATION_ALGORITHM,
+                "signature": base64.b64encode(b"\x00" * 64).decode("ascii"),
+            }
+        ),
         encoding="utf-8",
     )
     code, out, err = run(
